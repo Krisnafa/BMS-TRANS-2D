@@ -7,9 +7,17 @@
 
   function getPointerPos(e) {
     const rect = canvas.getBoundingClientRect();
+    const rawX = e.clientX - rect.left;
+    const rawY = e.clientY - rect.top;
+    if (isVirtualRotated) {
+      return {
+        x: rawY,
+        y: Math.max(0, rect.width - rawX),
+      };
+    }
     return {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+      x: rawX,
+      y: rawY,
     };
   }
 
@@ -76,6 +84,7 @@
     trafficDensity: "NORMAL", // "SEPI" (3) | "NORMAL" (5) | "RAMAI" (8)
     weatherMode: "AUTO",      // "AUTO" | "CLEAR" | "RAIN"
     timeMode: "REALTIME",     // "REALTIME" | "MORNING" | "AFTERNOON" | "EVENING" | "NIGHT"
+    orientationMode: "AUTO",  // "AUTO" | "LANDSCAPE" | "PORTRAIT"
   };
 
   function loadSettings() {
@@ -94,6 +103,9 @@
         if (["REALTIME", "MORNING", "AFTERNOON", "EVENING", "NIGHT"].includes(parsed.timeMode)) {
           settings.timeMode = parsed.timeMode;
         }
+        if (["AUTO", "LANDSCAPE", "PORTRAIT"].includes(parsed.orientationMode)) {
+          settings.orientationMode = parsed.orientationMode;
+        }
       }
     } catch (_) {}
   }
@@ -104,6 +116,109 @@
     } catch (_) {}
   }
   loadSettings();
+
+  let nativeOrientationLocked = false;
+  let isVirtualRotated = false;
+
+  function requestNativeAppOrientation(mode) {
+    // 1. Bridge native wrapper / Android WebView / Capacitor / Cordova jika tersedia
+    try {
+      if (window.Android && typeof window.Android.setOrientation === "function") {
+        window.Android.setOrientation(mode);
+        return true;
+      }
+      if (window.NativeBridge && typeof window.NativeBridge.setScreenOrientation === "function") {
+        window.NativeBridge.setScreenOrientation(mode);
+        return true;
+      }
+      if (
+        window.Capacitor &&
+        window.Capacitor.Plugins &&
+        window.Capacitor.Plugins.ScreenOrientation
+      ) {
+        if (mode === "AUTO") {
+          window.Capacitor.Plugins.ScreenOrientation.unlock();
+        } else {
+          window.Capacitor.Plugins.ScreenOrientation.lock({
+            orientation: mode === "LANDSCAPE" ? "landscape" : "portrait",
+          });
+        }
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function applyOrientationSetting(userTriggered = false) {
+    const mode = settings.orientationMode;
+    nativeOrientationLocked = false;
+
+    // Nonaktifkan fallback rotasi virtual agar tidak hanya memutar tampilan canvas game
+    isVirtualRotated = false;
+    document.documentElement.dataset.appOrientation = mode.toLowerCase();
+
+    // Sinkronkan juga meta screen-orientation untuk mode aplikasi terpasang (PWA / WebView)
+    let orientationMeta = document.querySelector('meta[name="screen-orientation"]');
+    if (!orientationMeta) {
+      orientationMeta = document.createElement("meta");
+      orientationMeta.name = "screen-orientation";
+      document.head.appendChild(orientationMeta);
+    }
+    orientationMeta.content =
+      mode === "AUTO" ? "any" : mode === "LANDSCAPE" ? "landscape" : "portrait";
+
+    const handledByWrapper = requestNativeAppOrientation(mode);
+    if (handledByWrapper) {
+      nativeOrientationLocked = mode !== "AUTO";
+    }
+
+    try {
+      if (mode === "AUTO") {
+        if (screen.orientation && typeof screen.orientation.unlock === "function") {
+          screen.orientation.unlock();
+        } else if (typeof screen.unlockOrientation === "function") {
+          screen.unlockOrientation();
+        }
+      } else {
+        const targetLock = mode === "LANDSCAPE" ? "landscape" : "portrait";
+        if (screen.orientation && typeof screen.orientation.lock === "function") {
+          // Banyak browser/WebView mewajibkan fullscreen terlebih dahulu sebelum mengunci orientasi aplikasi
+          if (
+            userTriggered &&
+            !document.fullscreenElement &&
+            document.documentElement &&
+            typeof document.documentElement.requestFullscreen === "function"
+          ) {
+            await document.documentElement.requestFullscreen().catch(() => {});
+          }
+          await screen.orientation.lock(targetLock);
+          nativeOrientationLocked = true;
+        } else if (typeof screen.lockOrientation === "function") {
+          nativeOrientationLocked = !!screen.lockOrientation(targetLock);
+        }
+      }
+    } catch (_) {
+      nativeOrientationLocked = handledByWrapper && mode !== "AUTO";
+    }
+
+    if (typeof resize === "function") {
+      resize();
+    }
+
+    if (userTriggered) {
+      const label =
+        mode === "AUTO" ? "Otomatis" : mode === "LANDSCAPE" ? "Landscape" : "Portrait";
+      if (mode !== "AUTO" && !nativeOrientationLocked) {
+        showToast(
+          `Orientasi Aplikasi: ${label} (aktifkan layar penuh / rotasi sistem jika belum terkunci)`,
+          2.6,
+          "rgba(2, 132, 199, 0.90)"
+        );
+      } else {
+        showToast(`Orientasi Aplikasi: ${label}`, 2.0, "rgba(2, 132, 199, 0.90)");
+      }
+    }
+  }
 
   // Economy, Passenger & Ticket System
   let money = 150000;
@@ -3853,6 +3968,12 @@
       const next = order[(order.indexOf(settings.weatherMode) + 1) % order.length];
       settings.weatherMode = next;
       saveSettings();
+    } else if (btnId === "set_orientation") {
+      const order = ["AUTO", "LANDSCAPE", "PORTRAIT"];
+      const next = order[(order.indexOf(settings.orientationMode) + 1) % order.length];
+      settings.orientationMode = next;
+      saveSettings();
+      applyOrientationSetting(true);
     } else if (btnId === "set_time" || btnId === "hud_time_toggle") {
       const order = ["REALTIME", "MORNING", "AFTERNOON", "EVENING", "NIGHT"];
       const labels = {
@@ -4776,7 +4897,7 @@
 
   function drawModalPanel(w, h, title, subtitle) {
     const panelW = Math.min(440, w - 24);
-    const panelH = Math.min(435, h - 20);
+    const panelH = Math.min(475, h - 18);
     const px = (w - panelW) / 2;
     const py = (h - panelH) / 2;
     const isCompact = panelH < 400;
@@ -4893,6 +5014,18 @@
               ? "CERAH"
               : "HUJAN",
         active: true,
+      },
+      {
+        id: "set_orientation",
+        title: "Orientasi Layar",
+        desc: "Kunci orientasi aplikasi Otomatis, Landscape, atau Portrait",
+        value:
+          settings.orientationMode === "AUTO"
+            ? "OTOMATIS"
+            : settings.orientationMode === "LANDSCAPE"
+              ? "LANDSCAPE"
+              : "PORTRAIT",
+        active: settings.orientationMode !== "AUTO",
       },
     ];
 
@@ -5240,22 +5373,48 @@
   // =========================================================================
   // 14. MAIN RENDER LOOP (REAL-TIME SKY, WEATHER RAIN/CLOUDS & LIGHTING)
   // =========================================================================
+  function applyCanvasTransform() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (isVirtualRotated) {
+      ctx.setTransform(0, dpr, -dpr, 0, canvas.width, 0);
+    } else {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+  }
+
   function resize() {
     const vv = window.visualViewport;
     const rect = canvas.getBoundingClientRect();
-    viewW = Math.max(1, Math.round(vv ? vv.width : rect.width || window.innerWidth));
-    viewH = Math.max(1, Math.round(vv ? vv.height : rect.height || window.innerHeight));
+    const rawW = Math.max(1, Math.round(vv ? vv.width : rect.width || window.innerWidth));
+    const rawH = Math.max(1, Math.round(vv ? vv.height : rect.height || window.innerHeight));
+
+    // Jangan memutar canvas secara virtual; biarkan orientasi mengikuti jendela aplikasi secara native
+    isVirtualRotated = false;
+    viewW = rawW;
+    viewH = rawH;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(viewW * dpr);
-    canvas.height = Math.floor(viewH * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    canvas.width = Math.floor(rawW * dpr);
+    canvas.height = Math.floor(rawH * dpr);
+    applyCanvasTransform();
   }
   window.addEventListener("resize", resize);
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", resize);
   }
-  resize();
+  if (screen.orientation && typeof screen.orientation.addEventListener === "function") {
+    screen.orientation.addEventListener("change", () => {
+      if (settings.orientationMode !== "AUTO") {
+        applyOrientationSetting(false);
+      }
+    });
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && settings.orientationMode !== "AUTO") {
+      applyOrientationSetting(false);
+    }
+  });
+  applyOrientationSetting(false);
 
   function drawCloud(x, y, scale, cloudDarkness) {
     ctx.save();
@@ -5378,6 +5537,7 @@
     const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 1 / 60));
     const stepScale = dt * 60;
 
+    applyCanvasTransform();
     stepSimulation(dt, stepScale);
 
     const w = viewW;
