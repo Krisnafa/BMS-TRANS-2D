@@ -2,8 +2,8 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>BusSim 2D</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>BMS Trans 2D</title>
   <style>
     * {
       box-sizing: border-box;
@@ -14,6 +14,8 @@
     html, body {
       margin: 0;
       padding: 0;
+      position: fixed;
+      inset: 0;
       width: 100%;
       height: 100%;
       overflow: hidden;
@@ -22,40 +24,16 @@
     }
     canvas {
       display: block;
-      width: 100vw;
-      height: 100vh;
+      width: 100%;
+      height: 100%;
     }
     #bgmBtn {
-      position: fixed;
-      top: 14px;
-      right: 14px;
-      z-index: 15;
-      background: rgba(15, 23, 42, 0.72);
-      color: #f8fafc;
-      border: 1.5px solid rgba(255, 255, 255, 0.22);
-      border-radius: 999px;
-      padding: 7px 14px;
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: 0.4px;
-      cursor: pointer;
-      touch-action: manipulation;
-      backdrop-filter: blur(6px);
-      transition: transform 0.1s ease, background 0.15s ease;
-    }
-    #bgmBtn.active {
-      background: rgba(14, 165, 233, 0.85);
-      border-color: rgba(186, 230, 253, 0.7);
-    }
-    #bgmBtn:active {
-      transform: scale(0.95);
+      display: none !important;
     }
   </style>
 </head>
 <body>
-  <button id="bgmBtn" aria-label="Toggle Musik">♪ BGM</button>
   <canvas id="gameCanvas"></canvas>
-
   <script src="game.js"></script>
 </body>
 </html>
