@@ -2,6 +2,17 @@
   const canvas = document.getElementById("gameCanvas");
   const ctx = canvas.getContext("2d");
 
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+
+  function getPointerPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    };
+  }
+
   // Hilangkan tombol BGM di pojok kanan atas jika ada di DOM
   const bgmBtn = document.getElementById("bgmBtn");
   if (bgmBtn) {
@@ -3366,16 +3377,16 @@
       subLane = 1;
     }
 
-    const viewW = window.innerWidth || 800;
+    const safeW = viewW || 800;
     let spawnX = preferredX;
     if (spawnX === null) {
       if (dir === 1) {
         const spawnBehind = tier !== "slow" && Math.random() < 0.48;
         spawnX = spawnBehind
-          ? bus.x - viewW * 0.65 - 180 - Math.random() * 260
-          : bus.x + viewW * 0.85 + 180 + Math.random() * 320;
+          ? bus.x - safeW * 0.65 - 180 - Math.random() * 260
+          : bus.x + safeW * 0.85 + 180 + Math.random() * 320;
       } else {
-        spawnX = bus.x + viewW * 0.85 + 180 + Math.random() * 360;
+        spawnX = bus.x + safeW * 0.85 + 180 + Math.random() * 360;
       }
     }
 
@@ -3445,8 +3456,8 @@
   }
 
   function updateNpcTraffic(dt = 1 / 60, stepScale = 1.0) {
-    const viewW = window.innerWidth || 800;
-    const activeRadius = Math.max(1600, viewW * 1.85);
+    const safeW = viewW || 800;
+    const activeRadius = Math.max(1600, safeW * 1.85);
     const maxPerDir = getMaxCarsPerDirection();
 
     const leftCount = npcCars.filter((c) => c.dir === 1).length;
@@ -3893,12 +3904,13 @@
 
   canvas.addEventListener("pointerdown", (e) => {
     sfx.ensureContext();
+    const pt = getPointerPos(e);
 
     // Cek tombol Menu / Modal terlebih dahulu jika berada di MENU, PAUSED, atau ada Modal aktif
     if (gameState !== "PLAYING" || activeModal !== null) {
       for (let i = menuButtons.length - 1; i >= 0; i--) {
         const b = menuButtons[i];
-        if (pointInRect(e.clientX, e.clientY, b)) {
+        if (pointInRect(pt.x, pt.y, b)) {
           handleMenuAction(b.id);
           return;
         }
@@ -3907,30 +3919,30 @@
     }
 
     // Tombol Pengaturan Day-Night Cycle di HUD atas saat PLAYING
-    if (pointInRect(e.clientX, e.clientY, hitboxes.timeBtn)) {
+    if (pointInRect(pt.x, pt.y, hitboxes.timeBtn)) {
       handleMenuAction("hud_time_toggle");
       return;
     }
 
     // Tombol Menu/Pause di ujung kanan HUD atas saat PLAYING
-    if (pointInRect(e.clientX, e.clientY, hitboxes.menuBtn)) {
+    if (pointInRect(pt.x, pt.y, hitboxes.menuBtn)) {
       handleMenuAction("pause_open");
       return;
     }
 
-    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    activePointers.set(e.pointerId, { x: pt.x, y: pt.y });
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch (_) {}
 
-    if (pointInRect(e.clientX, e.clientY, hitboxes.ss)) {
+    if (pointInRect(pt.x, pt.y, hitboxes.ss)) {
       toggleEngineSS();
-    } else if (pointInRect(e.clientX, e.clientY, hitboxes.door)) {
+    } else if (pointInRect(pt.x, pt.y, hitboxes.door)) {
       toggleDoor();
-    } else if (pointInRect(e.clientX, e.clientY, hitboxes.shifter)) {
+    } else if (pointInRect(pt.x, pt.y, hitboxes.shifter)) {
       shifterPointerId = e.pointerId;
       shifterDragging = true;
-      shifterDragStartY = e.clientY;
+      shifterDragStartY = pt.y;
       shifterDragStartPos = shifterPos;
       shifterMoved = false;
     }
@@ -3938,11 +3950,12 @@
   });
 
   canvas.addEventListener("pointermove", (e) => {
+    const pt = getPointerPos(e);
     // Update hover state untuk tombol menu
     if (gameState !== "PLAYING" || activeModal !== null) {
       let foundHover = null;
       for (let i = menuButtons.length - 1; i >= 0; i--) {
-        if (pointInRect(e.clientX, e.clientY, menuButtons[i])) {
+        if (pointInRect(pt.x, pt.y, menuButtons[i])) {
           foundHover = menuButtons[i].id;
           break;
         }
@@ -3952,20 +3965,20 @@
       return;
     } else {
       const overHudBtn =
-        pointInRect(e.clientX, e.clientY, hitboxes.timeBtn) ||
-        pointInRect(e.clientX, e.clientY, hitboxes.menuBtn) ||
-        pointInRect(e.clientX, e.clientY, hitboxes.ss) ||
-        pointInRect(e.clientX, e.clientY, hitboxes.door) ||
-        pointInRect(e.clientX, e.clientY, hitboxes.horn) ||
-        pointInRect(e.clientX, e.clientY, hitboxes.shifter);
+        pointInRect(pt.x, pt.y, hitboxes.timeBtn) ||
+        pointInRect(pt.x, pt.y, hitboxes.menuBtn) ||
+        pointInRect(pt.x, pt.y, hitboxes.ss) ||
+        pointInRect(pt.x, pt.y, hitboxes.door) ||
+        pointInRect(pt.x, pt.y, hitboxes.horn) ||
+        pointInRect(pt.x, pt.y, hitboxes.shifter);
       canvas.style.cursor = overHudBtn ? "pointer" : "default";
     }
 
     if (!activePointers.has(e.pointerId)) return;
-    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    activePointers.set(e.pointerId, { x: pt.x, y: pt.y });
 
     if (e.pointerId === shifterPointerId && shifterDragging && hitboxes.shifter) {
-      const dy = e.clientY - shifterDragStartY;
+      const dy = pt.y - shifterDragStartY;
       if (Math.abs(dy) > 5) shifterMoved = true;
 
       const trackTravel = Math.max(26, hitboxes.shifter.h - 32);
@@ -3997,10 +4010,11 @@
       }
     } catch (_) {}
 
+    const pt = getPointerPos(e);
     if (e.pointerId === shifterPointerId) {
       if (hitboxes.shifter) {
         if (!shifterMoved) {
-          const relY = e.clientY - hitboxes.shifter.y;
+          const relY = pt.y - hitboxes.shifter.y;
           const third = hitboxes.shifter.h / 3;
           const tappedSlot = relY < third ? 0 : relY < third * 2 ? 1 : 2;
           setGearSlot(tappedSlot);
@@ -5227,12 +5241,20 @@
   // 14. MAIN RENDER LOOP (REAL-TIME SKY, WEATHER RAIN/CLOUDS & LIGHTING)
   // =========================================================================
   function resize() {
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(window.innerWidth * dpr);
-    canvas.height = Math.floor(window.innerHeight * dpr);
+    const vv = window.visualViewport;
+    const rect = canvas.getBoundingClientRect();
+    viewW = Math.max(1, Math.round(vv ? vv.width : rect.width || window.innerWidth));
+    viewH = Math.max(1, Math.round(vv ? vv.height : rect.height || window.innerHeight));
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(viewW * dpr);
+    canvas.height = Math.floor(viewH * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
   window.addEventListener("resize", resize);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", resize);
+  }
   resize();
 
   function drawCloud(x, y, scale, cloudDarkness) {
@@ -5358,8 +5380,8 @@
 
     stepSimulation(dt, stepScale);
 
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const w = viewW;
+    const h = viewH;
     const isPortrait = h > w;
     const zoneBlend = getZoneBlend(bus.x);
     const lighting = getLightingState();
@@ -5453,8 +5475,8 @@
       drawCloud(cx, cy, 0.85 + (c % 3) * 0.28, weatherCloudiness);
     }
 
-    const camX = bus.x - w * (isPortrait ? 0.42 : 0.38);
-    const camY = bus.y - h * (isPortrait ? 0.47 : 0.55);
+    const camX = bus.x - w * (isPortrait ? 0.44 : 0.38);
+    const camY = bus.y - h * (isPortrait ? 0.58 : 0.55);
 
     // 2. Multi-Biome Parallax Background
     const horizonY = bus.y - camY + 48;
