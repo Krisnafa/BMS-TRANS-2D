@@ -239,20 +239,23 @@
   let nextLightningTimer = 7.0;
 
   const rainDrops = [];
-  for (let i = 0; i < 160; i++) {
+  for (let i = 0; i < 95; i++) {
     rainDrops.push({
       x: Math.random() * 1600,
       y: Math.random() * 900,
-      len: 14 + Math.random() * 14,
-      speed: 14 + Math.random() * 8,
+      len: 5 + Math.random() * 5,
+      speed: 12 + Math.random() * 6,
     });
   }
+
+  const rainSplashes = [];
+  const tireSplashes = [];
 
   function updateWeatherAndTime(dt, stepScale = 1.0) {
     // 1. Update Real-Time Day/Night Phase
     dayPhase = getEffectiveDayPhase();
 
-    // 2. Update Weather
+    // 2. Update Weather (Hujan Sedang)
     let targetCloud = 0.0;
     let targetRain = 0.0;
 
@@ -262,36 +265,36 @@
       targetRain = 0.0;
     } else if (settings.weatherMode === "RAIN") {
       weatherState = "RAIN";
-      targetCloud = 1.0;
-      targetRain = 1.0;
+      targetCloud = 0.85;
+      targetRain = 0.62;
     } else {
       const wCycle = simTime % WEATHER_TOTAL_DUR;
       if (wCycle < WEATHER_CLEAR_DUR) {
         weatherState = "CLEAR";
         if (wCycle < 4.0) {
           const k = 1.0 - wCycle / 4.0;
-          targetCloud = k * 0.6;
-          targetRain = k * 0.5;
+          targetCloud = k * 0.55;
+          targetRain = k * 0.35;
         } else if (wCycle > WEATHER_CLEAR_DUR - 5.0) {
-          targetCloud = ((wCycle - (WEATHER_CLEAR_DUR - 5.0)) / 5.0) * 0.65;
+          targetCloud = ((wCycle - (WEATHER_CLEAR_DUR - 5.0)) / 5.0) * 0.6;
         }
       } else if (wCycle < WEATHER_CLEAR_DUR + WEATHER_CLOUDY_DUR) {
         weatherState = "CLOUDY";
         const cTime = wCycle - WEATHER_CLEAR_DUR;
-        targetCloud = 0.65 + Math.min(0.35, (cTime / WEATHER_CLOUDY_DUR) * 0.35);
+        targetCloud = 0.6 + Math.min(0.25, (cTime / WEATHER_CLOUDY_DUR) * 0.25);
         if (cTime > WEATHER_CLOUDY_DUR - 3.0) {
-          targetRain = ((cTime - (WEATHER_CLOUDY_DUR - 3.0)) / 3.0) * 0.4;
+          targetRain = ((cTime - (WEATHER_CLOUDY_DUR - 3.0)) / 3.0) * 0.3;
         }
       } else {
         weatherState = "RAIN";
         const rTime = wCycle - (WEATHER_CLEAR_DUR + WEATHER_CLOUDY_DUR);
-        targetCloud = 1.0;
+        targetCloud = 0.85;
         if (rTime < 2.5) {
-          targetRain = 0.4 + (rTime / 2.5) * 0.6;
+          targetRain = 0.3 + (rTime / 2.5) * 0.32;
         } else if (rTime > WEATHER_RAIN_DUR - 3.0) {
-          targetRain = Math.max(0, (WEATHER_RAIN_DUR - rTime) / 3.0);
+          targetRain = Math.max(0, ((WEATHER_RAIN_DUR - rTime) / 3.0) * 0.62);
         } else {
-          targetRain = 1.0;
+          targetRain = 0.62;
         }
       }
     }
@@ -304,11 +307,11 @@
     if (lightningFlash > 0) {
       lightningFlash = Math.max(0, lightningFlash - dt * 3.8);
     }
-    if (weatherRainIntensity > 0.65) {
+    if (weatherRainIntensity > 0.55) {
       nextLightningTimer -= dt;
       if (nextLightningTimer <= 0) {
-        lightningFlash = 0.65;
-        nextLightningTimer = 6.0 + Math.random() * 9.0;
+        lightningFlash = 0.38;
+        nextLightningTimer = 14.0 + Math.random() * 12.0;
         sfx.playThunder();
       }
     }
@@ -3084,6 +3087,8 @@
 
     violatedTrafficLights.clear();
     particles.length = 0;
+    rainSplashes.length = 0;
+    tireSplashes.length = 0;
     resetBusStops();
     initTraffic(START_X);
 
@@ -3143,6 +3148,8 @@
     }
 
     particles.length = 0;
+    rainSplashes.length = 0;
+    tireSplashes.length = 0;
     initTraffic(bus.x);
 
     activeModal = null;
@@ -3506,6 +3513,9 @@
     if (gameState === "MENU") {
       simTime += dt;
       updateWeatherAndTime(dt, stepScale);
+      const isPortraitMenu = getEffectivePortrait(viewW, viewH);
+      const menuCamX = bus.x - viewW * (isPortraitMenu ? 0.44 : 0.38);
+      updateRainSplashes(dt, stepScale, menuCamX, viewW);
       const roadInfo = getRoadAtX(bus.x, LEFT_LANE_OFFSETS[0]);
       bus.y = roadInfo.y;
       bus.angle = roadInfo.angle;
@@ -3529,6 +3539,9 @@
     if (Math.abs(targetDoor - doorProgress) < 0.004) doorProgress = targetDoor;
 
     updateWeatherAndTime(dt, stepScale);
+    const isPortraitPlay = getEffectivePortrait(viewW, viewH);
+    const playCamX = bus.x - viewW * (isPortraitPlay ? 0.44 : 0.38);
+    updateRainSplashes(dt, stepScale, playCamX, viewW);
 
     if (!shifterDragging) {
       const stiffness = 0.28 * stepScale;
@@ -4877,15 +4890,117 @@
   const FAR_TILES = [farMountainTile, farVillageTile, farCityTile];
   const NEAR_TILES = [nearHillTile, nearVillageTile, nearCityTile];
 
+  function updateRainSplashes(dt, stepScale, camX, w) {
+    if (weatherRainIntensity > 0.05 && rainSplashes.length < 75) {
+      const spawnCount = Math.floor(weatherRainIntensity * 3.2 * stepScale + Math.random());
+      for (let i = 0; i < spawnCount; i++) {
+        const sx = camX - 40 + Math.random() * (w + 80);
+        const roadOffsetY = -56 + Math.random() * 91;
+        const sy = getTerrainY(sx) + roadOffsetY;
+
+        rainSplashes.push({
+          x: sx,
+          y: sy,
+          life: 0,
+          maxLife: 0.24 + Math.random() * 0.14,
+          maxRx: 2.8 + Math.random() * 2.2,
+          maxRy: 1.0 + Math.random() * 0.7,
+          bounceH: 2.5 + Math.random() * 2.5,
+        });
+      }
+    }
+
+    for (let i = rainSplashes.length - 1; i >= 0; i--) {
+      const s = rainSplashes[i];
+      s.life += dt;
+      if (s.life >= s.maxLife) {
+        rainSplashes.splice(i, 1);
+      }
+    }
+
+    if (weatherRainIntensity > 0.2 && Math.abs(speed) > 8 && tireSplashes.length < 60) {
+      const cosA = Math.cos(bus.angle);
+      const sinA = Math.sin(bus.angle);
+      const dirSign = speed >= 0 ? -1 : 1;
+      const sprayProb = 1 - Math.pow(1 - Math.min(0.75, (Math.abs(speed) / 50) * weatherRainIntensity), stepScale);
+
+      [REAR_AXLE_X, FRONT_AXLE_X].forEach((axleX) => {
+        if (Math.random() < sprayProb) {
+          const wx = bus.x + axleX * cosA;
+          const wy = bus.y + axleX * sinA;
+          tireSplashes.push({
+            x: wx + dirSign * (4 + Math.random() * 4),
+            y: wy - 0.5,
+            vx: dirSign * (0.8 + Math.random() * 1.4) + speed * WORLD_PX_PER_KMH * 0.35,
+            vy: -0.45 - Math.random() * 0.85,
+            r: 1.0 + Math.random() * 1.1,
+            life: 0,
+            maxLife: 0.28 + Math.random() * 0.14,
+          });
+        }
+      });
+    }
+
+    for (let i = tireSplashes.length - 1; i >= 0; i--) {
+      const t = tireSplashes[i];
+      t.x += t.vx * stepScale;
+      t.y += t.vy * stepScale;
+      t.vy += 0.08 * stepScale;
+      t.life += dt;
+      if (t.life >= t.maxLife) {
+        tireSplashes.splice(i, 1);
+      }
+    }
+  }
+
+  function drawRainSplashes() {
+    if (rainSplashes.length === 0 && tireSplashes.length === 0) return;
+    ctx.save();
+
+    for (let i = 0; i < rainSplashes.length; i++) {
+      const s = rainSplashes[i];
+      const prog = s.life / s.maxLife;
+      const alpha = (1 - prog) * (0.28 + weatherRainIntensity * 0.32);
+
+      const rx = 0.8 + s.maxRx * prog;
+      const ry = 0.3 + s.maxRy * prog;
+
+      ctx.strokeStyle = `rgba(224, 242, 254, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (prog < 0.65) {
+        const arcY = Math.sin((prog / 0.65) * Math.PI) * s.bounceH;
+        const spreadX = prog * 3.2;
+        ctx.fillStyle = `rgba(224, 242, 254, ${(alpha * 1.15).toFixed(3)})`;
+        ctx.fillRect(s.x - spreadX, s.y - arcY, 1.1, 1.1);
+        ctx.fillRect(s.x + spreadX, s.y - arcY * 0.85, 1.1, 1.1);
+      }
+    }
+
+    for (let i = 0; i < tireSplashes.length; i++) {
+      const t = tireSplashes[i];
+      const alpha = (1 - t.life / t.maxLife) * 0.42;
+      ctx.fillStyle = `rgba(224, 242, 254, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
   function drawRainOverlay(w, h, stepScale = 1.0) {
     if (weatherRainIntensity <= 0.02) return;
     ctx.save();
-    ctx.strokeStyle = `rgba(186, 230, 253, ${0.18 + weatherRainIntensity * 0.36})`;
-    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = `rgba(186, 230, 253, ${0.22 + weatherRainIntensity * 0.34})`;
+    ctx.lineWidth = 0.85;
     ctx.lineCap = "round";
 
-    const windShift = -4.5 - speed * 0.12;
-    const activeDrops = Math.floor(rainDrops.length * weatherRainIntensity);
+    const windShift = -2.6 - speed * 0.08;
+    const activeDrops = Math.floor(rainDrops.length * Math.min(1, weatherRainIntensity / 0.62));
 
     ctx.beginPath();
     for (let i = 0; i < activeDrops; i++) {
@@ -4899,7 +5014,7 @@
         d.x = Math.random() * w;
       }
       ctx.moveTo(d.x, d.y);
-      ctx.lineTo(d.x + windShift * 0.9, d.y + d.len);
+      ctx.lineTo(d.x + windShift * 0.45, d.y + d.len);
     }
     ctx.stroke();
     ctx.restore();
@@ -5071,6 +5186,7 @@
     ctx.translate(-camX, -camY);
 
     drawUnlimitedRoad(camX, w, h, lighting.lampsOn);
+    drawRainSplashes();
 
     particles.forEach((p) => {
       const alpha = (1 - p.life / p.maxLife) * p.alpha;
