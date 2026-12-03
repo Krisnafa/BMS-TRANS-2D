@@ -120,29 +120,31 @@
   let nativeOrientationLocked = false;
   let isVirtualRotated = false;
 
-  function requestNativeAppOrientation(mode) {
-    // 1. Bridge native wrapper / Android WebView / Capacitor / Cordova jika tersedia
+  function getAndroidBridge() {
     try {
-      if (window.Android && typeof window.Android.setOrientation === "function") {
-        window.Android.setOrientation(mode);
+      if (window.AndroidBridge) return window.AndroidBridge;
+    } catch (_) {}
+    try {
+      if (window.parent && window.parent.AndroidBridge) return window.parent.AndroidBridge;
+    } catch (_) {}
+    try {
+      if (window.top && window.top.AndroidBridge) return window.top.AndroidBridge;
+    } catch (_) {}
+    return null;
+  }
+
+  function syncNativeOrientationBridge(mode) {
+    const bridge = getAndroidBridge();
+    if (!bridge) return false;
+    try {
+      if (mode === "PORTRAIT" && typeof bridge.setPortrait === "function") {
+        bridge.setPortrait();
         return true;
-      }
-      if (window.NativeBridge && typeof window.NativeBridge.setScreenOrientation === "function") {
-        window.NativeBridge.setScreenOrientation(mode);
+      } else if (mode === "LANDSCAPE" && typeof bridge.setLandscape === "function") {
+        bridge.setLandscape();
         return true;
-      }
-      if (
-        window.Capacitor &&
-        window.Capacitor.Plugins &&
-        window.Capacitor.Plugins.ScreenOrientation
-      ) {
-        if (mode === "AUTO") {
-          window.Capacitor.Plugins.ScreenOrientation.unlock();
-        } else {
-          window.Capacitor.Plugins.ScreenOrientation.lock({
-            orientation: mode === "LANDSCAPE" ? "landscape" : "portrait",
-          });
-        }
+      } else if (typeof bridge.setAuto === "function") {
+        bridge.setAuto();
         return true;
       }
     } catch (_) {}
@@ -153,52 +155,30 @@
     const mode = settings.orientationMode;
     nativeOrientationLocked = false;
 
-    // Nonaktifkan fallback rotasi virtual agar tidak hanya memutar tampilan canvas game
-    isVirtualRotated = false;
-    document.documentElement.dataset.appOrientation = mode.toLowerCase();
-
-    // Sinkronkan juga meta screen-orientation untuk mode aplikasi terpasang (PWA / WebView)
-    let orientationMeta = document.querySelector('meta[name="screen-orientation"]');
-    if (!orientationMeta) {
-      orientationMeta = document.createElement("meta");
-      orientationMeta.name = "screen-orientation";
-      document.head.appendChild(orientationMeta);
-    }
-    orientationMeta.content =
-      mode === "AUTO" ? "any" : mode === "LANDSCAPE" ? "landscape" : "portrait";
-
-    const handledByWrapper = requestNativeAppOrientation(mode);
-    if (handledByWrapper) {
-      nativeOrientationLocked = mode !== "AUTO";
+    // Prioritaskan AndroidBridge (Sketchware WebView / iframe parent) bila tersedia
+    if (userTriggered || mode !== "AUTO") {
+      const bridged = syncNativeOrientationBridge(mode);
+      if (bridged) {
+        nativeOrientationLocked = true;
+      }
     }
 
     try {
       if (mode === "AUTO") {
         if (screen.orientation && typeof screen.orientation.unlock === "function") {
           screen.orientation.unlock();
-        } else if (typeof screen.unlockOrientation === "function") {
-          screen.unlockOrientation();
         }
       } else {
         const targetLock = mode === "LANDSCAPE" ? "landscape" : "portrait";
         if (screen.orientation && typeof screen.orientation.lock === "function") {
-          // Banyak browser/WebView mewajibkan fullscreen terlebih dahulu sebelum mengunci orientasi aplikasi
-          if (
-            userTriggered &&
-            !document.fullscreenElement &&
-            document.documentElement &&
-            typeof document.documentElement.requestFullscreen === "function"
-          ) {
-            await document.documentElement.requestFullscreen().catch(() => {});
-          }
           await screen.orientation.lock(targetLock);
           nativeOrientationLocked = true;
-        } else if (typeof screen.lockOrientation === "function") {
-          nativeOrientationLocked = !!screen.lockOrientation(targetLock);
         }
       }
     } catch (_) {
-      nativeOrientationLocked = handledByWrapper && mode !== "AUTO";
+      if (!getAndroidBridge()) {
+        nativeOrientationLocked = false;
+      }
     }
 
     if (typeof resize === "function") {
@@ -208,15 +188,7 @@
     if (userTriggered) {
       const label =
         mode === "AUTO" ? "Otomatis" : mode === "LANDSCAPE" ? "Landscape" : "Portrait";
-      if (mode !== "AUTO" && !nativeOrientationLocked) {
-        showToast(
-          `Orientasi Aplikasi: ${label} (aktifkan layar penuh / rotasi sistem jika belum terkunci)`,
-          2.6,
-          "rgba(2, 132, 199, 0.90)"
-        );
-      } else {
-        showToast(`Orientasi Aplikasi: ${label}`, 2.0, "rgba(2, 132, 199, 0.90)");
-      }
+      showToast(`Orientasi Layar: ${label}`, 2.0, "rgba(2, 132, 199, 0.90)");
     }
   }
 
@@ -3928,6 +3900,9 @@
     } else if (btnId === "menu_settings") {
       activeModal = "SETTINGS";
     } else if (btnId === "modal_close") {
+      if (activeModal === "SETTINGS") {
+        applyOrientationSetting(false);
+      }
       activeModal = null;
     } else if (btnId === "pause_open") {
       gasPressed = false;
@@ -5018,7 +4993,7 @@
       {
         id: "set_orientation",
         title: "Orientasi Layar",
-        desc: "Kunci orientasi aplikasi Otomatis, Landscape, atau Portrait",
+        desc: "Kunci tampilan Otomatis, Landscape, atau Portrait",
         value:
           settings.orientationMode === "AUTO"
             ? "OTOMATIS"
@@ -5388,10 +5363,18 @@
     const rawW = Math.max(1, Math.round(vv ? vv.width : rect.width || window.innerWidth));
     const rawH = Math.max(1, Math.round(vv ? vv.height : rect.height || window.innerHeight));
 
-    // Jangan memutar canvas secara virtual; biarkan orientasi mengikuti jendela aplikasi secara native
-    isVirtualRotated = false;
-    viewW = rawW;
-    viewH = rawH;
+    const hasNativeBridge = Boolean(getAndroidBridge());
+    const wantLandscape = settings.orientationMode === "LANDSCAPE" && rawH > rawW;
+    const wantPortrait = settings.orientationMode === "PORTRAIT" && rawW > rawH;
+    isVirtualRotated = !nativeOrientationLocked && !hasNativeBridge && (wantLandscape || wantPortrait);
+
+    if (isVirtualRotated) {
+      viewW = rawH;
+      viewH = rawW;
+    } else {
+      viewW = rawW;
+      viewH = rawH;
+    }
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.floor(rawW * dpr);
@@ -5402,18 +5385,6 @@
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", resize);
   }
-  if (screen.orientation && typeof screen.orientation.addEventListener === "function") {
-    screen.orientation.addEventListener("change", () => {
-      if (settings.orientationMode !== "AUTO") {
-        applyOrientationSetting(false);
-      }
-    });
-  }
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && settings.orientationMode !== "AUTO") {
-      applyOrientationSetting(false);
-    }
-  });
   applyOrientationSetting(false);
 
   function drawCloud(x, y, scale, cloudDarkness) {
