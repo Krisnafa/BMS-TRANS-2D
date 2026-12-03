@@ -2,23 +2,62 @@
   const canvas = document.getElementById("gameCanvas");
   const ctx = canvas.getContext("2d");
 
-  let viewW = window.innerWidth;
-  let viewH = window.innerHeight;
+  // Hilangkan kilatan layar biru muda transparan bawaan WebView/browser saat canvas disentuh
+  canvas.style.webkitTapHighlightColor = "transparent";
+  canvas.style.touchAction = "none";
+  canvas.style.userSelect = "none";
+  canvas.style.webkitUserSelect = "none";
+  canvas.style.outline = "none";
+
+  let physW = window.innerWidth;
+  let physH = window.innerHeight;
+  let viewW = physW;
+  let viewH = physH;
+  let virtualRot = 0; // 0 = normal, 1 = +90deg (virtual landscape inside physical portrait), -1 = -90deg (virtual portrait inside physical landscape)
+
+  const settings = {
+    bgmEnabled: false,
+    sfxEnabled: true,
+    trafficDensity: "NORMAL", // "SEPI" (3) | "NORMAL" (5) | "RAMAI" (8)
+    weatherMode: "AUTO",      // "AUTO" | "CLEAR" | "RAIN"
+    timeMode: "REALTIME",     // "REALTIME" | "MORNING" | "AFTERNOON" | "EVENING" | "NIGHT"
+    orientationMode: "AUTO",  // "AUTO" | "LANDSCAPE" | "PORTRAIT"
+  };
+
+  function recomputeVirtualViewport() {
+    const isPhysPortrait = physH > physW;
+    if (settings.orientationMode === "LANDSCAPE" && isPhysPortrait) {
+      virtualRot = 1;
+      viewW = physH;
+      viewH = physW;
+    } else if (settings.orientationMode === "PORTRAIT" && !isPhysPortrait) {
+      virtualRot = -1;
+      viewW = physH;
+      viewH = physW;
+    } else {
+      virtualRot = 0;
+      viewW = physW;
+      viewH = physH;
+    }
+  }
+
+  function toVirtualCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    if (virtualRot === 1) {
+      // Physical (px, py) in [0..physW, 0..physH] -> Virtual (vx, vy) in [0..physH, 0..physW]
+      return { x: py, y: physW - px };
+    }
+    if (virtualRot === -1) {
+      // Physical (px, py) in [0..physW, 0..physH] -> Virtual (vx, vy) in [0..physH, 0..physW]
+      return { x: physH - py, y: px };
+    }
+    return { x: px, y: py };
+  }
 
   function getPointerPos(e) {
-    const rect = canvas.getBoundingClientRect();
-    const rawX = e.clientX - rect.left;
-    const rawY = e.clientY - rect.top;
-    if (isVirtualRotated) {
-      return {
-        x: Math.max(0, rect.height - rawY),
-        y: rawX,
-      };
-    }
-    return {
-      x: rawX,
-      y: rawY,
-    };
+    return toVirtualCoords(e.clientX, e.clientY);
   }
 
   // Hilangkan tombol BGM di pojok kanan atas jika ada di DOM
@@ -78,15 +117,6 @@
   let lastFrameTime = null;
 
   // Settings (Persisted in localStorage)
-  const settings = {
-    bgmEnabled: false,
-    sfxEnabled: true,
-    trafficDensity: "NORMAL", // "SEPI" (3) | "NORMAL" (5) | "RAMAI" (8)
-    weatherMode: "AUTO",      // "AUTO" | "CLEAR" | "RAIN"
-    timeMode: "REALTIME",     // "REALTIME" | "MORNING" | "AFTERNOON" | "EVENING" | "NIGHT"
-    orientationMode: "AUTO",  // "AUTO" | "LANDSCAPE" | "PORTRAIT"
-  };
-
   function loadSettings() {
     try {
       const raw = localStorage.getItem(STORAGE_SETTINGS_KEY) || localStorage.getItem(LEGACY_SETTINGS_KEY);
@@ -116,81 +146,6 @@
     } catch (_) {}
   }
   loadSettings();
-
-  let nativeOrientationLocked = false;
-  let isVirtualRotated = false;
-
-  function getAndroidBridge() {
-    try {
-      if (window.AndroidBridge) return window.AndroidBridge;
-    } catch (_) {}
-    try {
-      if (window.parent && window.parent.AndroidBridge) return window.parent.AndroidBridge;
-    } catch (_) {}
-    try {
-      if (window.top && window.top.AndroidBridge) return window.top.AndroidBridge;
-    } catch (_) {}
-    return null;
-  }
-
-  function syncNativeOrientationBridge(mode) {
-    const bridge = getAndroidBridge();
-    if (!bridge) return false;
-    try {
-      if (mode === "PORTRAIT" && typeof bridge.setPortrait === "function") {
-        bridge.setPortrait();
-        return true;
-      } else if (mode === "LANDSCAPE" && typeof bridge.setLandscape === "function") {
-        bridge.setLandscape();
-        return true;
-      } else if (typeof bridge.setAuto === "function") {
-        bridge.setAuto();
-        return true;
-      }
-    } catch (_) {}
-    return false;
-  }
-
-  async function applyOrientationSetting(userTriggered = false) {
-    const mode = settings.orientationMode;
-    nativeOrientationLocked = false;
-
-    // Prioritaskan AndroidBridge (Sketchware WebView / iframe parent) bila tersedia
-    if (userTriggered || mode !== "AUTO") {
-      const bridged = syncNativeOrientationBridge(mode);
-      if (bridged) {
-        nativeOrientationLocked = true;
-      }
-    }
-
-    try {
-      if (mode === "AUTO") {
-        if (screen.orientation && typeof screen.orientation.unlock === "function") {
-          screen.orientation.unlock();
-        }
-      } else {
-        const targetLock = mode === "LANDSCAPE" ? "landscape" : "portrait";
-        if (screen.orientation && typeof screen.orientation.lock === "function") {
-          await screen.orientation.lock(targetLock);
-          nativeOrientationLocked = true;
-        }
-      }
-    } catch (_) {
-      if (!getAndroidBridge()) {
-        nativeOrientationLocked = false;
-      }
-    }
-
-    if (typeof resize === "function") {
-      resize();
-    }
-
-    if (userTriggered) {
-      const label =
-        mode === "AUTO" ? "Otomatis" : mode === "LANDSCAPE" ? "Landscape" : "Portrait";
-      showToast(`Orientasi Layar: ${label}`, 2.0, "rgba(2, 132, 199, 0.90)");
-    }
-  }
 
   // Economy, Passenger & Ticket System
   let money = 150000;
@@ -239,6 +194,43 @@
   }
 
   let dayPhase = getEffectiveDayPhase();
+
+  function applyScreenOrientationLock(mode) {
+    try {
+      if (screen.orientation && typeof screen.orientation.lock === "function") {
+        if (mode === "LANDSCAPE") {
+          screen.orientation.lock("landscape").catch(() => {});
+        } else if (mode === "PORTRAIT") {
+          screen.orientation.lock("portrait").catch(() => {});
+        } else if (typeof screen.orientation.unlock === "function") {
+          screen.orientation.unlock();
+        }
+      }
+    } catch (_) {}
+  }
+
+  function getEffectivePortrait(w = viewW, h = viewH) {
+    if (settings.orientationMode === "PORTRAIT") return true;
+    if (settings.orientationMode === "LANDSCAPE") return false;
+    return h > w;
+  }
+
+  function cycleOrientationMode(showFeedback = true) {
+    const order = ["AUTO", "LANDSCAPE", "PORTRAIT"];
+    const labels = {
+      AUTO: "Orientasi Otomatis (Mengikuti Layar)",
+      LANDSCAPE: "Orientasi Virtual Landscape (Mendatar)",
+      PORTRAIT: "Orientasi Virtual Portrait (Tegak)",
+    };
+    const next = order[(order.indexOf(settings.orientationMode) + 1) % order.length];
+    settings.orientationMode = next;
+    saveSettings();
+    recomputeVirtualViewport();
+    applyScreenOrientationLock(next);
+    if (showFeedback) {
+      showToast(`🔄 ${labels[next]}`, 2.2, "rgba(15, 23, 42, 0.88)");
+    }
+  }
 
   let weatherState = "CLEAR"; // "CLEAR" | "CLOUDY" | "RAIN"
   let weatherCloudiness = 0.0;
@@ -323,18 +315,42 @@
   }
 
   function getLightingState() {
-    // dayPhase: 0.00 = 00:00, 0.25 = 06:00, 0.50 = 12:00, 0.75 = 18:00
-    const rawSun = Math.sin((dayPhase - 0.25) * Math.PI * 2);
-    const dayFactor = Math.max(0, Math.min(1, (rawSun + 0.22) / 1.12));
-    const twilight = Math.max(0, 1.0 - Math.abs(rawSun) * 3.2) * (1.0 - weatherCloudiness * 0.55);
+    // dayPhase: 0.00 = 00:00, 0.25 = 06:00 (Pagi), 0.50 = 12:00 (Siang), 0.75 = 18:00 (Sore), 0.90 = 21:36 (Malam)
+    let dayFactor = 0.0;
+    let twilight = 0.0;
 
-    const effectiveLight = dayFactor * (1.0 - weatherCloudiness * 0.26);
-    // Kegelapan malam dibatasi agar jalan, bus & lingkungan tetap terang dan jelas
-    const darkness = Math.max(0, Math.min(0.35, (1.0 - effectiveLight) * 0.37));
-    const lampsOn = effectiveLight < 0.56 || weatherRainIntensity > 0.28;
+    if (dayPhase >= 0.22 && dayPhase < 0.33) {
+      // Pagi hari: transisi fajar ke pagi cerah
+      const k = (dayPhase - 0.22) / 0.11;
+      dayFactor = 0.35 + k * 0.55;
+      twilight = Math.sin(k * Math.PI) * 0.55;
+    } else if (dayPhase >= 0.33 && dayPhase <= 0.67) {
+      // Siang hari: terang penuh
+      const noonCurve = Math.sin(((dayPhase - 0.33) / 0.34) * Math.PI);
+      dayFactor = 0.90 + noonCurve * 0.10;
+      twilight = 0.0;
+    } else if (dayPhase > 0.67 && dayPhase <= 0.79) {
+      // Sore hari: hangat keemasan lalu meredup menjelang malam
+      const k = (dayPhase - 0.67) / 0.12;
+      dayFactor = Math.max(0.12, 0.90 * (1.0 - k * 0.85));
+      twilight = Math.sin(k * Math.PI) * 0.85;
+    } else {
+      // Malam hari (00:00 - 05:16 dan 18:57 - 24:00)
+      dayFactor = 0.06;
+      twilight = 0.0;
+    }
+
+    twilight = twilight * (1.0 - weatherCloudiness * 0.65);
+    const effectiveLight = dayFactor * (1.0 - weatherCloudiness * 0.22);
+
+    // Pagi & Siang: darkness = 0 (tidak gelap), Sore: sedikit redup hangat, Malam: gelap terkendali
+    const darkness = Math.max(0, Math.min(0.42, (1.0 - effectiveLight) * 0.44));
+
+    // Lampu (PJU, sorot lampu, headlight/taillight) HANYA menyala saat sore senja/malam atau hujan lebat (TIDAK nyala terus saat pagi/siang)
+    const lampsOn = effectiveLight < 0.42 || weatherRainIntensity > 0.45;
     const neonIntensity = lampsOn
-      ? Math.max(0.60, Math.min(1.0, (1.0 - effectiveLight) * 1.15 + weatherRainIntensity * 0.35))
-      : 0.30;
+      ? Math.max(0.45, Math.min(1.0, (1.0 - effectiveLight) * 1.1 + weatherRainIntensity * 0.35))
+      : 0.0;
 
     let hh = "12";
     let mm = "00";
@@ -741,74 +757,80 @@
     return c;
   }
 
-  // --- ZONE 1: PEGUNUNGAN & HUTAN ---
+  // --- ZONE 1: PEGUNUNGAN & HUTAN (FLAT 2D MINIMALIST) ---
   const farMountainTile = createOffscreen(1200, 260, (g, w, h) => {
-    g.fillStyle = "#334155";
+    g.fillStyle = "#64748b";
     g.beginPath();
     g.moveTo(0, h);
-    g.lineTo(0, h * 0.58);
-    g.lineTo(140, h * 0.22);
-    g.lineTo(290, h * 0.52);
-    g.lineTo(480, h * 0.14);
-    g.lineTo(680, h * 0.48);
-    g.lineTo(860, h * 0.20);
-    g.lineTo(1040, h * 0.50);
-    g.lineTo(1200, h * 0.58);
+    g.lineTo(0, h * 0.62);
+    g.lineTo(150, h * 0.24);
+    g.lineTo(310, h * 0.56);
+    g.lineTo(490, h * 0.16);
+    g.lineTo(690, h * 0.52);
+    g.lineTo(870, h * 0.22);
+    g.lineTo(1050, h * 0.54);
+    g.lineTo(1200, h * 0.62);
     g.lineTo(1200, h);
     g.closePath();
     g.fill();
 
-    g.fillStyle = "rgba(148, 163, 184, 0.25)";
+    // Sisi bayangan lereng gunung (flat 2-tone)
+    g.fillStyle = "#475569";
     g.beginPath();
-    g.moveTo(480, h * 0.14);
-    g.lineTo(540, h * 0.45);
-    g.lineTo(440, h * 0.36);
+    g.moveTo(150, h * 0.24);
+    g.lineTo(310, h * 0.56);
+    g.lineTo(195, h * 0.56);
     g.closePath();
     g.fill();
 
     g.beginPath();
-    g.moveTo(860, h * 0.20);
-    g.lineTo(920, h * 0.46);
-    g.lineTo(820, h * 0.38);
+    g.moveTo(490, h * 0.16);
+    g.lineTo(690, h * 0.52);
+    g.lineTo(545, h * 0.52);
+    g.closePath();
+    g.fill();
+
+    g.beginPath();
+    g.moveTo(870, h * 0.22);
+    g.lineTo(1050, h * 0.54);
+    g.lineTo(920, h * 0.54);
     g.closePath();
     g.fill();
   });
 
   const nearHillTile = createOffscreen(1200, 220, (g, w, h) => {
-    g.fillStyle = "#15803d";
+    g.fillStyle = "#4d7c0f";
     g.beginPath();
     g.moveTo(0, h);
-    g.lineTo(0, h * 0.56);
-    g.bezierCurveTo(200, h * 0.30, 380, h * 0.62, 600, h * 0.44);
-    g.bezierCurveTo(820, h * 0.26, 1020, h * 0.60, 1200, h * 0.56);
+    g.lineTo(0, h * 0.58);
+    g.bezierCurveTo(220, h * 0.34, 400, h * 0.62, 620, h * 0.46);
+    g.bezierCurveTo(840, h * 0.30, 1040, h * 0.60, 1200, h * 0.58);
     g.lineTo(1200, h);
     g.closePath();
     g.fill();
 
-    const treePositions = [70, 190, 310, 460, 590, 740, 880, 1030, 1140];
+    // Pohon cemara flat minimalis
+    const treePositions = [80, 210, 340, 490, 620, 770, 910, 1060];
     treePositions.forEach((tx, idx) => {
-      const ty = h * 0.52 + Math.sin(idx * 1.4) * 14;
-      const scale = 0.85 + (idx % 3) * 0.15;
+      const ty = h * 0.54 + Math.sin(idx * 1.4) * 12;
+      const scale = 0.85 + (idx % 3) * 0.14;
       g.save();
       g.translate(tx, ty);
       g.scale(scale, scale);
 
-      g.fillStyle = "#451a03";
-      g.fillRect(-3, 0, 6, 16);
-
-      g.fillStyle = "#166534";
+      g.fillStyle = "#3f6212";
       g.beginPath();
-      g.moveTo(0, -28);
-      g.lineTo(15, -4);
-      g.lineTo(-15, -4);
+      g.moveTo(0, -34);
+      g.lineTo(13, -6);
+      g.lineTo(-13, -6);
       g.closePath();
       g.fill();
 
-      g.fillStyle = "#22c55e";
+      g.fillStyle = "#65a30d";
       g.beginPath();
-      g.moveTo(0, -38);
-      g.lineTo(12, -16);
-      g.lineTo(-12, -16);
+      g.moveTo(0, -34);
+      g.lineTo(0, -6);
+      g.lineTo(-13, -6);
       g.closePath();
       g.fill();
 
@@ -816,91 +838,83 @@
     });
   });
 
-  // --- ZONE 2: PEDESAAN ---
+  // --- ZONE 2: PEDESAAN (FLAT 2D MINIMALIST) ---
   const farVillageTile = createOffscreen(1200, 260, (g, w, h) => {
-    g.fillStyle = "#475569";
+    g.fillStyle = "#64748b";
     g.beginPath();
     g.moveTo(0, h);
-    g.lineTo(0, h * 0.65);
-    g.bezierCurveTo(280, h * 0.42, 540, h * 0.68, 820, h * 0.46);
-    g.bezierCurveTo(1000, h * 0.36, 1120, h * 0.58, 1200, h * 0.65);
+    g.lineTo(0, h * 0.66);
+    g.bezierCurveTo(300, h * 0.48, 560, h * 0.68, 840, h * 0.50);
+    g.bezierCurveTo(1020, h * 0.42, 1130, h * 0.60, 1200, h * 0.66);
     g.lineTo(1200, h);
     g.closePath();
     g.fill();
   });
 
   const nearVillageTile = createOffscreen(1200, 220, (g, w, h) => {
-    g.fillStyle = "#65a30d";
+    g.fillStyle = "#84cc16";
     g.beginPath();
     g.moveTo(0, h);
-    g.lineTo(0, h * 0.60);
-    g.bezierCurveTo(300, h * 0.48, 600, h * 0.64, 900, h * 0.50);
-    g.bezierCurveTo(1050, h * 0.44, 1140, h * 0.56, 1200, h * 0.60);
+    g.lineTo(0, h * 0.62);
+    g.bezierCurveTo(300, h * 0.52, 600, h * 0.65, 900, h * 0.54);
+    g.bezierCurveTo(1060, h * 0.48, 1140, h * 0.58, 1200, h * 0.62);
     g.lineTo(1200, h);
     g.closePath();
     g.fill();
 
-    g.strokeStyle = "#4d7c0f";
-    g.lineWidth = 2.5;
-    for (let row = 0; row < 3; row++) {
-      const ry = h * (0.62 + row * 0.08);
-      g.beginPath();
-      g.moveTo(0, ry);
-      g.bezierCurveTo(400, ry - 12, 800, ry + 10, 1200, ry - 4);
-      g.stroke();
-    }
+    // Petak sawah datar minimalis
+    g.fillStyle = "#65a30d";
+    g.beginPath();
+    g.moveTo(0, h);
+    g.lineTo(0, h * 0.72);
+    g.bezierCurveTo(400, h * 0.64, 800, h * 0.76, 1200, h * 0.68);
+    g.lineTo(1200, h);
+    g.closePath();
+    g.fill();
 
-    const clusters = [130, 440, 770, 1050];
+    // Siluet rumah desa & pohon bulat datar
+    const clusters = [140, 460, 790, 1060];
     clusters.forEach((cx, i) => {
-      const baseY = h * 0.58 + (i % 2) * 8;
+      const baseY = h * 0.60 + (i % 2) * 6;
       for (let k = 0; k < 2; k++) {
-        const hx = cx + k * 56;
-        g.fillStyle = k === 0 ? "#fef3c7" : "#e2e8f0";
-        g.fillRect(hx, baseY - 22, 42, 22);
-        g.fillStyle = k === 0 ? "#b45309" : "#9a3412";
+        const hx = cx + k * 54;
+        g.fillStyle = k === 0 ? "#fef3c7" : "#f1f5f9";
+        g.fillRect(hx, baseY - 20, 38, 20);
+        g.fillStyle = k === 0 ? "#c2410c" : "#b45309";
         g.beginPath();
-        g.moveTo(hx - 5, baseY - 22);
-        g.lineTo(hx + 21, baseY - 36);
-        g.lineTo(hx + 47, baseY - 22);
+        g.moveTo(hx - 4, baseY - 20);
+        g.lineTo(hx + 19, baseY - 33);
+        g.lineTo(hx + 42, baseY - 20);
         g.closePath();
         g.fill();
-        g.fillStyle = "#facc15";
-        g.fillRect(hx + 10, baseY - 15, 8, 8);
-        g.fillRect(hx + 24, baseY - 15, 8, 8);
       }
-      const px = cx - 18;
-      g.strokeStyle = "#78350f";
-      g.lineWidth = 3.5;
+      const tx = cx - 18;
+      g.fillStyle = "#78350f";
+      g.fillRect(tx - 2, baseY - 16, 4, 16);
+      g.fillStyle = "#4d7c0f";
       g.beginPath();
-      g.moveTo(px, baseY);
-      g.quadraticCurveTo(px - 6, baseY - 28, px + 4, baseY - 50);
-      g.stroke();
-      g.fillStyle = "#15803d";
-      for (let a = -2.4; a <= 0.6; a += 0.75) {
-        g.beginPath();
-        g.ellipse(px + 4 + Math.cos(a) * 12, baseY - 50 + Math.sin(a) * 6, 13, 3.5, a, 0, Math.PI * 2);
-        g.fill();
-      }
+      g.arc(tx, baseY - 24, 13, 0, Math.PI * 2);
+      g.fill();
     });
   });
 
-  // --- ZONE 3: PERKOTAAN ---
+  // --- ZONE 3: PERKOTAAN (FLAT 2D MINIMALIST) ---
   const farCityTile = createOffscreen(1200, 260, (g, w, h) => {
     const towers = [
-      { x: 20, w: 68, h: 155, c: "#1e293b" },
-      { x: 96, w: 54, h: 120, c: "#334155" },
-      { x: 162, w: 82, h: 185, c: "#0f172a", spire: true },
-      { x: 256, w: 62, h: 135, c: "#1e293b" },
-      { x: 332, w: 90, h: 168, c: "#334155" },
-      { x: 438, w: 58, h: 112, c: "#1e293b" },
-      { x: 510, w: 76, h: 195, c: "#0f172a", spire: true },
-      { x: 600, w: 64, h: 140, c: "#334155" },
-      { x: 678, w: 86, h: 162, c: "#1e293b" },
-      { x: 780, w: 56, h: 124, c: "#334155" },
-      { x: 850, w: 88, h: 180, c: "#0f172a", spire: true },
-      { x: 952, w: 66, h: 138, c: "#1e293b" },
-      { x: 1032, w: 78, h: 156, c: "#334155" },
-      { x: 1122, w: 62, h: 118, c: "#1e293b" },
+      { x: 24, w: 66, h: 150, c: "#475569" },
+      { x: 102, w: 54, h: 118, c: "#64748b" },
+      { x: 168, w: 80, h: 182, c: "#334155", spire: true },
+      { x: 262, w: 62, h: 134, c: "#475569" },
+      { x: 338, w: 88, h: 165, c: "#64748b" },
+      { x: 440, w: 58, h: 110, c: "#475569" },
+      { x: 512, w: 76, h: 192, c: "#334155", spire: true },
+      { x: 602, w: 64, h: 138, c: "#64748b" },
+      { x: 680, w: 84, h: 160, c: "#475569" },
+      { x: 780, w: 56, h: 122, c: "#64748b" },
+      { x: 850, w: 86, h: 178, c: "#334155", spire: true },
+      { x: 950, w: 66, h: 136, c: "#475569" },
+      { x: 1030, w: 78, h: 154, c: "#64748b" },
+      { x: 1120, w: 62, h: 116, c: "#475569" },
     ];
 
     towers.forEach((t) => {
@@ -908,41 +922,32 @@
       g.fillStyle = t.c;
       g.fillRect(t.x, topY, t.w, t.h);
 
+      g.fillStyle = "rgba(255, 255, 255, 0.08)";
+      g.fillRect(t.x, topY, t.w * 0.35, t.h);
+
       if (t.spire) {
-        g.strokeStyle = "#94a3b8";
-        g.lineWidth = 2;
-        g.beginPath();
-        g.moveTo(t.x + t.w / 2, topY);
-        g.lineTo(t.x + t.w / 2, topY - 24);
-        g.stroke();
-        g.fillStyle = "#ef4444";
-        g.beginPath();
-        g.arc(t.x + t.w / 2, topY - 25, 2.5, 0, Math.PI * 2);
-        g.fill();
+        g.fillStyle = "#94a3b8";
+        g.fillRect(t.x + t.w / 2 - 1, topY - 22, 2, 22);
       }
 
-      g.fillStyle = "rgba(254, 240, 138, 0.42)";
-      for (let wy = topY + 12; wy < h - 38; wy += 14) {
-        for (let wx = t.x + 10; wx < t.x + t.w - 12; wx += 14) {
-          if ((wx + wy) % 3 !== 0) {
-            g.fillRect(wx, wy, 7, 7);
-          }
-        }
+      g.fillStyle = "rgba(254, 249, 195, 0.28)";
+      for (let wy = topY + 16; wy < h - 40; wy += 16) {
+        g.fillRect(t.x + 10, wy, t.w - 20, 4);
       }
     });
   });
 
   const nearCityTile = createOffscreen(1200, 220, (g, w, h) => {
     const blocks = [
-      { x: 15, w: 110, h: 95, c: "#475569", accent: "#0284c7" },
-      { x: 145, w: 95, h: 78, c: "#64748b", accent: "#f59e0b" },
-      { x: 265, w: 130, h: 108, c: "#334155", accent: "#38bdf8" },
-      { x: 425, w: 100, h: 82, c: "#475569", accent: "#10b981" },
-      { x: 550, w: 125, h: 102, c: "#334155", accent: "#0284c7" },
-      { x: 705, w: 98, h: 84, c: "#64748b", accent: "#f97316" },
-      { x: 830, w: 135, h: 112, c: "#334155", accent: "#38bdf8" },
-      { x: 995, w: 105, h: 86, c: "#475569", accent: "#eab308" },
-      { x: 1115, w: 75, h: 76, c: "#64748b", accent: "#0284c7" },
+      { x: 18, w: 108, h: 92, c: "#64748b", accent: "#38bdf8" },
+      { x: 146, w: 94, h: 76, c: "#94a3b8", accent: "#fbbf24" },
+      { x: 264, w: 128, h: 105, c: "#475569", accent: "#38bdf8" },
+      { x: 422, w: 98, h: 80, c: "#64748b", accent: "#34d399" },
+      { x: 546, w: 124, h: 100, c: "#475569", accent: "#38bdf8" },
+      { x: 700, w: 96, h: 82, c: "#94a3b8", accent: "#fb923c" },
+      { x: 824, w: 132, h: 108, c: "#475569", accent: "#38bdf8" },
+      { x: 988, w: 104, h: 84, c: "#64748b", accent: "#facc15" },
+      { x: 1110, w: 74, h: 74, c: "#94a3b8", accent: "#38bdf8" },
     ];
 
     blocks.forEach((b) => {
@@ -950,162 +955,76 @@
       g.fillStyle = b.c;
       g.fillRect(b.x, topY, b.w, b.h);
       g.fillStyle = b.accent;
-      g.fillRect(b.x, topY, b.w, 6);
-      g.fillStyle = "#bae6fd";
-      for (let wy = topY + 14; wy < h - 32; wy += 16) {
-        for (let wx = b.x + 12; wx < b.x + b.w - 16; wx += 20) {
-          g.fillRect(wx, wy, 12, 9);
-        }
+      g.fillRect(b.x, topY, b.w, 5);
+      g.fillStyle = "rgba(224, 242, 254, 0.55)";
+      for (let wy = topY + 14; wy < h - 30; wy += 16) {
+        g.fillRect(b.x + 12, wy, b.w - 24, 6);
       }
     });
   });
 
-  // Heavy-Duty 2D Vector Bus/Truck Wheel
+  // Flat 2D Minimalist Bus/Truck Wheel
   const wheelSprite = createOffscreen(180, 180, (g, w, h) => {
     const cx = w / 2;
     const cy = h / 2;
     const outerR = 82;
-    const rimOuterR = 50;
-    const dishR = 43;
-
-    g.fillStyle = "#090d16";
-    const treadCount = 32;
-    for (let i = 0; i < treadCount; i++) {
-      const a = (i * Math.PI * 2) / treadCount;
-      g.save();
-      g.translate(cx, cy);
-      g.rotate(a);
-      g.fillRect(outerR - 3, -2.8, 4.4, 5.6);
-      g.restore();
-    }
-
-    const tireGrad = g.createRadialGradient(cx, cy, rimOuterR - 2, cx, cy, outerR);
-    tireGrad.addColorStop(0.0, "#0f172a");
-    tireGrad.addColorStop(0.38, "#1e293b");
-    tireGrad.addColorStop(0.78, "#111827");
-    tireGrad.addColorStop(1.0, "#090d16");
-    g.fillStyle = tireGrad;
-    g.beginPath();
-    g.arc(cx, cy, outerR, 0, Math.PI * 2);
-    g.fill();
-
-    g.strokeStyle = "rgba(148, 163, 184, 0.22)";
-    g.lineWidth = 2;
-    g.beginPath();
-    g.arc(cx, cy, outerR - 11, 0, Math.PI * 2);
-    g.stroke();
-
-    const lipGrad = g.createLinearGradient(cx - rimOuterR, cy - rimOuterR, cx + rimOuterR, cy + rimOuterR);
-    lipGrad.addColorStop(0, "#ffffff");
-    lipGrad.addColorStop(0.5, "#cbd5e1");
-    lipGrad.addColorStop(1, "#64748b");
-    g.fillStyle = lipGrad;
-    g.beginPath();
-    g.arc(cx, cy, rimOuterR, 0, Math.PI * 2);
-    g.fill();
-
-    const dishGrad = g.createRadialGradient(cx - 8, cy - 8, 10, cx, cy, dishR);
-    dishGrad.addColorStop(0, "#cbd5e1");
-    dishGrad.addColorStop(0.65, "#64748b");
-    dishGrad.addColorStop(1, "#1e293b");
-    g.fillStyle = dishGrad;
-    g.beginPath();
-    g.arc(cx, cy, dishR, 0, Math.PI * 2);
-    g.fill();
-
-    const ventCount = 10;
-    const ventDist = 31.5;
-    const ventR = 5.0;
-    for (let i = 0; i < ventCount; i++) {
-      const a = (i * Math.PI * 2) / ventCount;
-      const vx = cx + Math.cos(a) * ventDist;
-      const vy = cy + Math.sin(a) * ventDist;
-      g.fillStyle = "#090d16";
-      g.beginPath();
-      g.arc(vx, vy, ventR, 0, Math.PI * 2);
-      g.fill();
-    }
-
-    const hubGrad = g.createLinearGradient(cx - 18, cy - 18, cx + 18, cy + 18);
-    hubGrad.addColorStop(0, "#f8fafc");
-    hubGrad.addColorStop(1, "#64748b");
-    g.fillStyle = hubGrad;
-    g.beginPath();
-    g.arc(cx, cy, 22, 0, Math.PI * 2);
-    g.fill();
-
-    const lugDist = 18.2;
-    for (let i = 0; i < 10; i++) {
-      const a = (i * Math.PI * 2) / 10 + Math.PI / 10;
-      const lx = cx + Math.cos(a) * lugDist;
-      const ly = cy + Math.sin(a) * lugDist;
-      g.fillStyle = "#0f172a";
-      g.beginPath();
-      g.arc(lx, ly, 2.5, 0, Math.PI * 2);
-      g.fill();
-    }
+    const rimR = 48;
 
     g.fillStyle = "#1e293b";
     g.beginPath();
-    g.arc(cx, cy, 12.5, 0, Math.PI * 2);
-    g.fill();
-
-    g.fillStyle = "#0284c7";
-    g.beginPath();
-    g.arc(cx, cy, 5, 0, Math.PI * 2);
-    g.fill();
-  });
-
-  // Passenger Car 5-Spoke Alloy Wheel Sprite
-  const carWheelSprite = createOffscreen(120, 120, (g, w, h) => {
-    const cx = w / 2;
-    const cy = h / 2;
-    const outerR = 54;
-    const rimR = 36;
-
-    g.fillStyle = "#0f172a";
-    g.beginPath();
     g.arc(cx, cy, outerR, 0, Math.PI * 2);
     g.fill();
-
-    g.strokeStyle = "#1e293b";
-    g.lineWidth = 4;
-    g.beginPath();
-    g.arc(cx, cy, outerR - 7, 0, Math.PI * 2);
-    g.stroke();
 
     g.fillStyle = "#e2e8f0";
     g.beginPath();
     g.arc(cx, cy, rimR, 0, Math.PI * 2);
     g.fill();
 
+    g.fillStyle = "#94a3b8";
+    g.beginPath();
+    g.arc(cx, cy, 32, 0, Math.PI * 2);
+    g.fill();
+
     g.fillStyle = "#1e293b";
     g.beginPath();
-    g.arc(cx, cy, rimR - 4, 0, Math.PI * 2);
+    g.arc(cx - 20, cy, 5.5, 0, Math.PI * 2);
+    g.arc(cx + 20, cy, 5.5, 0, Math.PI * 2);
     g.fill();
 
-    g.strokeStyle = "#cbd5e1";
-    g.lineWidth = 6.5;
-    g.lineCap = "round";
-    for (let i = 0; i < 5; i++) {
-      const a = (i * Math.PI * 2) / 5;
-      g.beginPath();
-      g.moveTo(cx, cy);
-      g.lineTo(cx + Math.cos(a) * (rimR - 4), cy + Math.sin(a) * (rimR - 4));
-      g.stroke();
-    }
-
-    g.fillStyle = "#f8fafc";
+    g.fillStyle = "#334155";
     g.beginPath();
-    g.arc(cx, cy, 9, 0, Math.PI * 2);
-    g.fill();
-    g.fillStyle = "#0f172a";
-    g.beginPath();
-    g.arc(cx, cy, 4, 0, Math.PI * 2);
+    g.arc(cx, cy, 13, 0, Math.PI * 2);
     g.fill();
   });
 
-  // Modern Indonesian High-Decker Coach (2D Vector, ground-anchored at y = 0)
+  // Flat 2D Minimalist Car Wheel
+  const carWheelSprite = createOffscreen(120, 120, (g, w, h) => {
+    const cx = w / 2;
+    const cy = h / 2;
+    const outerR = 54;
+    const rimR = 34;
+
+    g.fillStyle = "#1e293b";
+    g.beginPath();
+    g.arc(cx, cy, outerR, 0, Math.PI * 2);
+    g.fill();
+
+    g.fillStyle = "#e2e8f0";
+    g.beginPath();
+    g.arc(cx, cy, rimR, 0, Math.PI * 2);
+    g.fill();
+
+    g.fillStyle = "#64748b";
+    g.fillRect(cx - 3, cy - 26, 6, 52);
+    g.fillRect(cx - 26, cy - 3, 52, 6);
+
+    g.fillStyle = "#1e293b";
+    g.beginPath();
+    g.arc(cx, cy, 8, 0, Math.PI * 2);
+    g.fill();
+  });
+
+  // Modern Indonesian High-Decker Coach (Flat 2D Minimalist, ground-anchored at y = 0)
   const BUS_SCALE = 0.30;
   const REAR_AXLE_X = -185 * BUS_SCALE;
   const FRONT_AXLE_X = 215 * BUS_SCALE;
@@ -1134,14 +1053,15 @@
 
   function drawVectorBus(g, engineOn, braking, lampsOn, isReversing = false) {
     g.save();
+    g.globalAlpha = 1.0;
     g.scale(BUS_SCALE, BUS_SCALE);
 
-    const lightsActive = engineOn;
+    const lightsActive = engineOn && lampsOn;
     const nightLightsActive = engineOn && lampsOn;
 
-    // 1. Dark Inner Wheel Wells (Clean & Sharp)
+    // 1. Ruang roda datar gelap
     [-185, 215].forEach((ax) => {
-      g.fillStyle = "#090d16";
+      g.fillStyle = "#0f172a";
       g.beginPath();
       g.arc(ax, ARCH_CENTER_Y, ARCH_RADIUS, Math.PI * 0.92, Math.PI * 2.08, false);
       g.lineTo(ax + ARCH_RADIUS, -16);
@@ -1150,267 +1070,74 @@
       g.fill();
     });
 
-    // 2. Twin Aerodynamic Roof AC Condenser Pods (Maroon & Silver + Neon Strip)
-    const acGrad = g.createLinearGradient(0, -220, 0, -205);
-    acGrad.addColorStop(0, "#f1f5f9");
-    acGrad.addColorStop(0.55, "#cbd5e1");
-    acGrad.addColorStop(1, "#7f1d1d");
-    g.fillStyle = acGrad;
+    // 2. AC Atap Flat Minimalis
+    g.fillStyle = "#f1f5f9";
     g.beginPath();
-    g.moveTo(-115, -206);
-    g.lineTo(-96, -219);
-    g.lineTo(132, -219);
-    g.lineTo(154, -206);
-    g.closePath();
+    g.roundRect(-105, -218, 250, 14, [6, 6, 0, 0]);
     g.fill();
-    g.strokeStyle = "#4c0519";
-    g.lineWidth = 2.5;
-    g.stroke();
 
-    g.fillStyle = "#4c0519";
-    for (let vx = -78; vx <= 112; vx += 24) {
-      g.beginPath();
-      g.roundRect(vx, -215, 16, 5, 2);
-      g.fill();
-    }
-
-    if (lightsActive) {
-      g.strokeStyle = "rgba(125, 211, 252, 0.55)";
-      g.lineWidth = 1.6;
-      g.beginPath();
-      g.moveTo(-92, -210);
-      g.lineTo(128, -210);
-      g.stroke();
-    }
-
-    // Rear aerodynamic roof spoiler (Merah Maroon)
-    g.fillStyle = "#4c0519";
+    // Spoiler belakang datar
+    g.fillStyle = "#881337";
     g.beginPath();
     g.moveTo(-396, -202);
-    g.lineTo(-405, -212);
-    g.lineTo(-370, -207);
+    g.lineTo(-404, -211);
+    g.lineTo(-372, -206);
     g.closePath();
     g.fill();
 
-    // 3. Main Body Shell (BMS Trans: Kombinasi Merah & Merah Maroon)
-    const bodyGrad = g.createLinearGradient(0, -206, 0, -20);
-    bodyGrad.addColorStop(0.0, "#ef4444");   // Merah cerah atas
-    bodyGrad.addColorStop(0.38, "#dc2626");  // Merah menyala tengah
-    bodyGrad.addColorStop(0.72, "#991b1b");  // Merah tua
-    bodyGrad.addColorStop(1.0, "#580c1f");   // Merah maroon dalam bawah
-    g.fillStyle = bodyGrad;
+    // 3. Bodi Utama Merah Marun (model bodi disamakan dengan NPC)
+    g.fillStyle = "#881337";
     traceBusBodyPath(g);
     g.fill();
 
-    // 4. Livery Graphics Merah Maroon & Tulisan "BMS Trans" Besar
+    // 4. Livery Marun + Tulisan "BMS Trans" di Bodi Samping
     g.save();
+    g.globalAlpha = 1.0;
     traceBusBodyPath(g);
     g.clip();
+    g.fillStyle = "#881337";
+    g.fillRect(-420, -225, 840, 235);
 
-    // Atap & mahkota atas aksen Merah Maroon
-    g.fillStyle = "#580c1f";
-    g.fillRect(-410, -208, 820, 22);
+    g.fillStyle = "#9f1239";
+    g.beginPath();
+    g.moveTo(-405, -120);
+    g.bezierCurveTo(-180, -102, 120, -84, 405, -74);
+    g.lineTo(405, -36);
+    g.lineTo(-405, -36);
+    g.closePath();
+    g.fill();
 
-    // Side skirt bawah Merah Maroon Gelap
-    g.fillStyle = "#3f0716";
+    g.fillStyle = "#facc15";
+    g.fillRect(-410, -38, 820, 3);
+
+    g.fillStyle = "#4c0519";
     g.fillRect(-410, -35, 820, 19);
 
-    // Garis list emas metalik pemisah skirt
-    g.fillStyle = "#facc15";
-    g.fillRect(-410, -38, 820, 3.2);
-
-    // Gelombang livery bodi samping Merah Maroon
-    g.fillStyle = "#6b0f1a";
-    g.beginPath();
-    g.moveTo(-405, -124);
-    g.bezierCurveTo(-185, -104, 115, -82, 405, -72);
-    g.lineTo(405, -38);
-    g.lineTo(-405, -38);
-    g.closePath();
-    g.fill();
-
-    // Gelombang aksen Merah Terang & Putih Mutiara
-    g.fillStyle = "#fff1f2";
-    g.beginPath();
-    g.moveTo(-405, -115);
-    g.bezierCurveTo(-150, -91, 140, -73, 405, -63);
-    g.lineTo(405, -51);
-    g.bezierCurveTo(130, -59, -160, -77, -405, -99);
-    g.closePath();
-    g.fill();
-
-    // List garis emas & merah menyala di sepanjang bodi
-    g.strokeStyle = "#facc15";
-    g.lineWidth = 3.5;
-    g.beginPath();
-    g.moveTo(-405, -117);
-    g.bezierCurveTo(-150, -93, 140, -75, 405, -65);
-    g.stroke();
-
-
-
-    // Tulisan "BMS Trans" BESAR & JELAS di bodi samping bus
+    // Tulisan "BMS Trans" di sisi bodi bus
     g.save();
-    g.translate(-95, -78);
-    g.rotate(0.045);
-
-    // Latar plakat maroon elegan dengan bingkai emas
-    const plaqueGrad = g.createLinearGradient(-145, -24, 145, 24);
-    plaqueGrad.addColorStop(0, "rgba(63, 7, 22, 0.90)");
-    plaqueGrad.addColorStop(0.5, "rgba(127, 29, 29, 0.88)");
-    plaqueGrad.addColorStop(1, "rgba(63, 7, 22, 0.90)");
-    g.fillStyle = plaqueGrad;
-    g.beginPath();
-    g.roundRect(-146, -24, 292, 46, 9);
-    g.fill();
-
-    g.strokeStyle = "#facc15";
-    g.lineWidth = 2.4;
-    g.stroke();
-
-
-
-    // Bayangan teks tegas
-    g.font = "600 33px system-ui, -apple-system, sans-serif";
+    g.translate(15, -72);
+    g.rotate(0.03);
+    g.font = "800 44px system-ui, -apple-system, sans-serif";
     g.textAlign = "center";
     g.textBaseline = "middle";
-    g.fillStyle = "rgba(24, 3, 10, 0.92)";
-    g.fillText("BMS Trans", 2, -2);
-
-    // Teks utama "BMS Trans" putih cerah bergradasi emas lembut
-    const textGrad = g.createLinearGradient(0, -18, 0, 10);
-    textGrad.addColorStop(0, "#ffffff");
-    textGrad.addColorStop(0.75, "#fef2f2");
-    textGrad.addColorStop(1, "#fde68a");
-    g.fillStyle = textGrad;
-    g.fillText("BMS Trans", 0, -4);
-
-    // Sub-label kecil "EXECUTIVE COACH" di bawah tulisan BMS Trans
-    g.fillStyle = "#facc15";
-    g.font = "600 8.5px system-ui, -apple-system, sans-serif";
-    g.fillText("E X E C U T I V E   C O A C H", 0, 15);
+    g.fillStyle = "#ffffff";
+    g.fillText("BMS Trans", 0, 0);
     g.restore();
 
     g.restore();
 
-    g.lineWidth = 3.5;
-    g.strokeStyle = "#2d0611";
-    traceBusBodyPath(g);
-    g.stroke();
-
-    // 5. Black & Maroon Fender Flares
-    [-185, 215].forEach((ax) => {
-      g.strokeStyle = "#18040a";
-      g.lineWidth = 5.5;
-      g.beginPath();
-      g.arc(ax, ARCH_CENTER_Y, ARCH_RADIUS, Math.PI - ARCH_START_ANG, ARCH_START_ANG, false);
-      g.stroke();
-
-      g.strokeStyle = "#facc15";
-      g.lineWidth = 1.4;
-      g.beginPath();
-      g.arc(ax, ARCH_CENTER_Y, ARCH_RADIUS + 3, Math.PI - ARCH_START_ANG, ARCH_START_ANG, false);
-      g.stroke();
-    });
-
-    // 6. Panoramic Smoked-Glass Windows + Interior Cabin Lighting
-    const glassGrad = g.createLinearGradient(0, -190, 0, -114);
-    glassGrad.addColorStop(0, "#090d16");
-    glassGrad.addColorStop(0.55, "#1e293b");
-    glassGrad.addColorStop(1, "#0f172a");
-
-    g.fillStyle = glassGrad;
+    // 5. Kaca Samping Tanpa Garis Pembatas Hitam (selaras dengan kaca NPC)
+    g.fillStyle = "#1e293b";
     g.beginPath();
     g.moveTo(-368, -184);
-    g.lineTo(222, -184);
-    g.lineTo(222, -116);
+    g.lineTo(286, -184);
+    g.lineTo(286, -110);
     g.lineTo(-368, -124);
     g.closePath();
     g.fill();
 
-    g.save();
-    g.beginPath();
-    g.moveTo(-368, -184);
-    g.lineTo(222, -184);
-    g.lineTo(222, -116);
-    g.lineTo(-368, -124);
-    g.closePath();
-    g.clip();
-
-    // Strip LED plafon kabin tipis & elegan saat malam/hujan dengan mesin menyala
-    if (nightLightsActive) {
-      g.fillStyle = "rgba(224, 242, 254, 0.36)";
-      g.fillRect(-365, -182, 585, 2.2);
-    }
-
-    g.fillStyle = "rgba(186, 230, 253, 0.14)";
-    for (let rx = -340; rx < 220; rx += 115) {
-      g.beginPath();
-      g.moveTo(rx, -186);
-      g.lineTo(rx + 36, -186);
-      g.lineTo(rx + 8, -114);
-      g.lineTo(rx - 22, -114);
-      g.closePath();
-      g.fill();
-    }
-
-    g.fillStyle = "rgba(9, 13, 22, 0.88)";
-    for (let px = -290; px <= 160; px += 74) {
-      g.fillRect(px, -186, 5, 72);
-    }
-    g.restore();
-
-    g.strokeStyle = "#facc15";
-    g.lineWidth = 1.8;
-    g.beginPath();
-    g.moveTo(-368, -184);
-    g.lineTo(222, -184);
-    g.stroke();
-
-    // 7. Driver Side Window (Sisi Kanan Pengemudi — pintu penumpang berada di sisi kiri bus)
-    g.fillStyle = glassGrad;
-    g.beginPath();
-    g.moveTo(230, -184);
-    g.lineTo(286, -184);
-    g.lineTo(286, -110);
-    g.lineTo(230, -115);
-    g.closePath();
-    g.fill();
-
-    g.save();
-    g.beginPath();
-    g.moveTo(230, -184);
-    g.lineTo(286, -184);
-    g.lineTo(286, -110);
-    g.lineTo(230, -115);
-    g.closePath();
-    g.clip();
-
-    if (nightLightsActive) {
-      g.fillStyle = "rgba(224, 242, 254, 0.32)";
-      g.fillRect(232, -182, 52, 2.2);
-    }
-
-    // Pantulan kaca jendela samping pengemudi
-    g.fillStyle = "rgba(186, 230, 253, 0.16)";
-    g.beginPath();
-    g.moveTo(244, -186);
-    g.lineTo(266, -186);
-    g.lineTo(250, -110);
-    g.lineTo(232, -110);
-    g.closePath();
-    g.fill();
-    g.restore();
-
-    g.strokeStyle = "#facc15";
-    g.lineWidth = 1.8;
-    g.beginPath();
-    g.moveTo(230, -184);
-    g.lineTo(286, -184);
-    g.stroke();
-
-    // 8. Front Windshield + Illuminated Destination Sign + Topi Strobo LED
-    g.fillStyle = glassGrad;
+    // 6. Kaca Depan Panoramic & Papan Trayek
+    g.fillStyle = "#1e293b";
     g.beginPath();
     g.moveTo(296, -186);
     g.lineTo(366, -186);
@@ -1419,244 +1146,114 @@
     g.closePath();
     g.fill();
 
-    // Lampu Topi / Marker Atas Kaca Depan (titik LED kecil & tajam)
-    if (lightsActive) {
-      const stroboPhase = Math.floor(simTime * 8) % 3;
-      const stroboCols = ["#ef4444", "#facc15", "#38bdf8"];
-      for (let si = 0; si < 3; si++) {
-        const sx = 344 + si * 11;
-        const isPeak = stroboPhase === si;
-        g.fillStyle = isPeak ? stroboCols[si] : "rgba(148, 163, 184, 0.45)";
-        g.beginPath();
-        g.arc(sx, -196, isPeak ? 2.6 : 1.8, 0, Math.PI * 2);
-        g.fill();
-      }
-    }
-
-    g.fillStyle = "rgba(51, 65, 85, 0.75)";
+    // Papan Trayek Depan Flat (menyesuaikan siang/malam)
+    g.fillStyle = lampsOn ? "#0f172a" : "#f8fafc";
     g.beginPath();
-    g.roundRect(312, -142, 16, 44, 6);
-    g.fill();
-    g.strokeStyle = "rgba(148, 163, 184, 0.55)";
-    g.lineWidth = 3;
-    g.beginPath();
-    g.moveTo(352, -102);
-    g.lineTo(344, -124);
-    g.stroke();
-
-    g.fillStyle = "rgba(224, 242, 254, 0.22)";
-    g.beginPath();
-    g.moveTo(312, -184);
-    g.lineTo(336, -184);
-    g.lineTo(324, -100);
-    g.lineTo(304, -100);
-    g.closePath();
+    g.roundRect(298, -152, 82, 11, 3);
     g.fill();
 
-    // Papan Trayek LED Depan ("BMS TRANS") menyala tajam saat mesin aktif
-    g.fillStyle = lightsActive ? "#1e1b18" : "#f8fafc";
-    g.beginPath();
-    g.moveTo(294, -153);
-    g.lineTo(382, -151);
-    g.lineTo(384, -140);
-    g.lineTo(294, -142);
-    g.closePath();
-    g.fill();
-    g.strokeStyle = lightsActive ? "#facc15" : "#dc2626";
-    g.lineWidth = 2;
-    g.stroke();
+    g.fillStyle = lampsOn ? "#facc15" : "#0f172a";
+    g.font = "700 7.5px system-ui, sans-serif";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText("BMS TRANS", 339, -146.5);
 
-    if (lightsActive) {
-      g.fillStyle = "#fde047";
-      g.font = "600 7.5px system-ui, sans-serif";
-      g.textAlign = "center";
-      g.textBaseline = "middle";
-      g.fillText("BMS TRANS", 338, -146.5);
-    }
-
-    // Pilar pemisah kaca depan & jendela pengemudi (Merah Maroon)
-    g.fillStyle = "#580c1f";
-    g.beginPath();
-    g.moveTo(286, -186);
-    g.lineTo(298, -186);
-    g.lineTo(298, -98);
-    g.lineTo(286, -110);
-    g.closePath();
-    g.fill();
-
-    // 9. Luggage Compartment & Rear Louvers
-    g.strokeStyle = "rgba(250, 204, 21, 0.45)";
-    g.lineWidth = 1.6;
-    const bagPanels = [-135, -60, 15, 90, 165];
-    for (let i = 0; i < bagPanels.length - 1; i++) {
-      const bx = bagPanels[i];
-      const bw = bagPanels[i + 1] - bx - 4;
-      g.strokeRect(bx, -84, bw, 42);
-      g.fillStyle = "#facc15";
-      g.fillRect(bx + bw / 2 - 7, -50, 14, 4);
-    }
-
-    g.fillStyle = "#2d0611";
-    for (let ly = -82; ly <= -50; ly += 7) {
-      g.fillRect(-376, ly, 42, 3.5);
-    }
-
-    // Side Marker LEDs (kecil & tajam tanpa lingkaran kabut)
-    [-330, -290, -25, 165, 315].forEach((mx) => {
-      g.fillStyle = lightsActive ? "#fbbf24" : "#92400e";
-      g.beginPath();
-      g.roundRect(mx, -30, 10, 4.5, 2);
-      g.fill();
-    });
-
-    // 10. Spion Tanduk Mirror (Merah & Maroon + Aksen Emas)
-    g.strokeStyle = "#18040a";
-    g.lineWidth = 4.5;
+    // Spion Tanduk Flat Minimalis
+    g.strokeStyle = "#1e293b";
+    g.lineWidth = 4;
     g.lineCap = "round";
     g.beginPath();
     g.moveTo(366, -172);
-    g.quadraticCurveTo(408, -182, 415, -148);
+    g.quadraticCurveTo(405, -180, 412, -148);
     g.stroke();
 
-    g.strokeStyle = "#94a3b8";
-    g.lineWidth = 2.5;
+    g.fillStyle = "#be123c";
     g.beginPath();
-    g.moveTo(378, -144);
-    g.lineTo(412, -140);
-    g.stroke();
-
-    g.fillStyle = "#991b1b";
-    g.beginPath();
-    g.roundRect(407, -154, 14, 34, 6);
+    g.roundRect(405, -154, 13, 32, 5);
     g.fill();
-    g.strokeStyle = "#facc15";
-    g.lineWidth = 1.8;
-    g.stroke();
 
-    // 11. Dual LED Projector Headlight, DRL & Focused Low-Beam Light Cone
+    // 7. Headlight & Realistic Volumetric Light Cone
     g.fillStyle = "#0f172a";
     g.beginPath();
-    g.moveTo(374, -62);
-    g.lineTo(397, -57);
-    g.lineTo(396, -37);
-    g.lineTo(372, -39);
-    g.closePath();
+    g.roundRect(374, -60, 22, 20, 4);
     g.fill();
 
-    // Dual Projector Lenses
     g.fillStyle = lightsActive ? "#ffffff" : "#cbd5e1";
     g.beginPath();
-    g.arc(389, -49, 5.2, 0, Math.PI * 2);
-    g.arc(379, -50, 4.2, 0, Math.PI * 2);
+    g.arc(389, -49, 5, 0, Math.PI * 2);
     g.fill();
-
-    // Foglamp bawah bumper
-    g.fillStyle = lightsActive ? "#fde047" : "#94a3b8";
-    g.beginPath();
-    g.arc(391, -30, 3.6, 0, Math.PI * 2);
-    g.fill();
-
-    // Alis DRL LED Putih-Biru Tajam
-    g.strokeStyle = lightsActive ? "#7dd3fc" : "#94a3b8";
-    g.lineWidth = 2.6;
-    g.beginPath();
-    g.moveTo(374, -58);
-    g.lineTo(395, -54);
-    g.stroke();
 
     if (lightsActive) {
       g.save();
       g.globalCompositeOperation = "lighter";
 
-      // Kilau lensa kecil & fokus (tidak menutupi bodi depan bus)
-      const lensSparkle = g.createRadialGradient(389, -49, 1, 389, -49, 13);
-      lensSparkle.addColorStop(0, "rgba(255, 255, 255, 0.85)");
-      lensSparkle.addColorStop(0.5, "rgba(186, 230, 253, 0.25)");
-      lensSparkle.addColorStop(1, "rgba(186, 230, 253, 0.0)");
-      g.fillStyle = lensSparkle;
+      const haloGrad = g.createRadialGradient(390, -49, 2, 390, -49, 26);
+      haloGrad.addColorStop(0, "rgba(255, 251, 235, 0.85)");
+      haloGrad.addColorStop(1, "rgba(255, 251, 235, 0)");
+      g.fillStyle = haloGrad;
       g.beginPath();
-      g.arc(389, -49, 13, 0, Math.PI * 2);
+      g.arc(390, -49, 26, 0, Math.PI * 2);
       g.fill();
 
-      // Sorot lampu rendah (low-beam) fokus ke aspal depan saat malam/hujan
       if (nightLightsActive) {
-        const beamReach = 285;
-        const beam = g.createLinearGradient(397, -46, 397 + beamReach, -10);
-        beam.addColorStop(0.0, "rgba(254, 252, 232, 0.24)");
-        beam.addColorStop(0.55, "rgba(224, 242, 254, 0.08)");
-        beam.addColorStop(1.0, "rgba(224, 242, 254, 0.0)");
-        g.fillStyle = beam;
+        // Smooth radial glow pengganti sorot cone pada lampu utama bus
+        const smoothHeadGlow = g.createRadialGradient(392, -49, 2, 392, -49, 64);
+        smoothHeadGlow.addColorStop(0, "rgba(254, 249, 195, 0.55)");
+        smoothHeadGlow.addColorStop(0.45, "rgba(254, 249, 195, 0.20)");
+        smoothHeadGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
+        g.fillStyle = smoothHeadGlow;
         g.beginPath();
-        g.moveTo(397, -51);
-        g.lineTo(397 + beamReach, -34);
-        g.lineTo(397 + beamReach, 6);
-        g.lineTo(397, -33);
-        g.closePath();
+        g.arc(392, -49, 64, 0, Math.PI * 2);
         g.fill();
       }
-
       g.restore();
     }
 
-    // 12. LED Taillight, Brake Light & Reverse Light
+    // 8. Taillight, Brake Light & Reverse Light Flat + Realistic Glow
     g.fillStyle = braking ? "#ff2a2a" : lightsActive ? "#f43f5e" : "#881337";
     g.beginPath();
-    g.roundRect(-397, -78, 12, 36, 4);
+    g.roundRect(-397, -78, 10, 36, 4);
     g.fill();
 
-    // Lampu Mundur Putih (menyala saat gigi R aktif)
     if (isReversing && engineOn) {
       g.fillStyle = "#ffffff";
       g.beginPath();
-      g.roundRect(-397, -40, 11, 9, 2);
+      g.roundRect(-397, -40, 10, 9, 2);
       g.fill();
     }
 
     if (braking || lightsActive || (isReversing && engineOn)) {
       g.save();
       g.globalCompositeOperation = "lighter";
-
       if (braking || lightsActive) {
-        g.fillStyle = braking ? "rgba(255, 42, 42, 0.45)" : "rgba(244, 63, 94, 0.20)";
+        const tailRadius = braking ? 36 : 18;
+        const tailGrad = g.createRadialGradient(-394, -60, 2, -394, -60, tailRadius);
+        tailGrad.addColorStop(0, braking ? "rgba(255, 42, 42, 0.72)" : "rgba(244, 63, 94, 0.35)");
+        tailGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
+        g.fillStyle = tailGrad;
         g.beginPath();
-        g.arc(-395, -60, braking ? 20 : 12, 0, Math.PI * 2);
-        g.fill();
-      }
-
-      if (braking) {
-        g.fillStyle = "#ff2a2a";
-        g.beginPath();
-        g.arc(-402, -209, 4.5, 0, Math.PI * 2);
+        g.arc(-394, -60, tailRadius, 0, Math.PI * 2);
         g.fill();
       }
 
       if (isReversing && engineOn) {
-        const revBeam = g.createLinearGradient(-397, -36, -485, -18);
-        revBeam.addColorStop(0, "rgba(255, 255, 255, 0.30)");
-        revBeam.addColorStop(1, "rgba(255, 255, 255, 0.0)");
-        g.fillStyle = revBeam;
+        const revGlow = g.createRadialGradient(-395, -35, 1, -395, -35, 24);
+        revGlow.addColorStop(0, "rgba(255, 255, 255, 0.65)");
+        revGlow.addColorStop(0.5, "rgba(255, 255, 255, 0.22)");
+        revGlow.addColorStop(1, "rgba(255, 255, 255, 0)");
+        g.fillStyle = revGlow;
         g.beginPath();
-        g.moveTo(-397, -40);
-        g.lineTo(-485, -36);
-        g.lineTo(-485, -6);
-        g.lineTo(-397, -31);
-        g.closePath();
+        g.arc(-395, -35, 24, 0, Math.PI * 2);
         g.fill();
       }
-
       g.restore();
     }
-
-    g.fillStyle = "#334155";
-    g.beginPath();
-    g.roundRect(-406, -30, 20, 8, 3);
-    g.fill();
 
     g.restore();
   }
 
   // =========================================================================
-  // 5. SMART NPC VEHICLE RENDERER (CARS +14% & FULL-SCALE HEAVY BOX TRUCK)
+  // 5. FLAT 2D MINIMALIST NPC VEHICLE RENDERER + REALISTIC LIGHTS
   // =========================================================================
   const CAR_SCALE_BOOST = 1.14;
 
@@ -1668,10 +1265,10 @@
       wheelR: 6.8 * CAR_SCALE_BOOST,
       axles: [-27, 28],
       colors: [
-        { top: "#f1f5f9", mid: "#cbd5e1", bot: "#64748b" },
-        { top: "#ef4444", mid: "#dc2626", bot: "#7f1d1d" },
-        { top: "#3b82f6", mid: "#2563eb", bot: "#1e3a8a" },
-        { top: "#334155", mid: "#1e293b", bot: "#090d16" },
+        { top: "#f1f5f9", mid: "#f1f5f9", bot: "#cbd5e1" },
+        { top: "#ef4444", mid: "#ef4444", bot: "#b91c1c" },
+        { top: "#3b82f6", mid: "#3b82f6", bot: "#1d4ed8" },
+        { top: "#475569", mid: "#475569", bot: "#334155" },
       ],
     },
     {
@@ -1681,9 +1278,9 @@
       wheelR: 7.0 * CAR_SCALE_BOOST,
       axles: [-29, 29],
       colors: [
-        { top: "#ffffff", mid: "#e2e8f0", bot: "#94a3b8" },
-        { top: "#fde68a", mid: "#d97706", bot: "#78350f" },
-        { top: "#94a3b8", mid: "#475569", bot: "#1e293b" },
+        { top: "#ffffff", mid: "#ffffff", bot: "#e2e8f0" },
+        { top: "#f59e0b", mid: "#f59e0b", bot: "#d97706" },
+        { top: "#94a3b8", mid: "#94a3b8", bot: "#64748b" },
       ],
     },
     {
@@ -1693,9 +1290,9 @@
       wheelR: 7.8 * CAR_SCALE_BOOST,
       axles: [-30, 30],
       colors: [
-        { top: "#1e293b", mid: "#0f172a", bot: "#020617" },
-        { top: "#22c55e", mid: "#15803d", bot: "#052e16" },
-        { top: "#f97316", mid: "#c2410c", bot: "#431407" },
+        { top: "#334155", mid: "#334155", bot: "#1e293b" },
+        { top: "#16a34a", mid: "#16a34a", bot: "#15803d" },
+        { top: "#ea580c", mid: "#ea580c", bot: "#c2410c" },
       ],
     },
     {
@@ -1705,9 +1302,9 @@
       wheelR: 10.0,
       axles: [-82, -58, 82],
       colors: [
-        { top: "#facc15", mid: "#eab308", bot: "#a16207", boxTop: "#ffffff", boxBot: "#cbd5e1", stripe: "#0284c7" },
-        { top: "#ef4444", mid: "#dc2626", bot: "#7f1d1d", boxTop: "#f8fafc", boxBot: "#cbd5e1", stripe: "#dc2626" },
-        { top: "#38bdf8", mid: "#0284c7", bot: "#0369a1", boxTop: "#ffffff", boxBot: "#e2e8f0", stripe: "#f59e0b" },
+        { top: "#eab308", mid: "#eab308", bot: "#ca8a04", boxTop: "#f8fafc", boxBot: "#cbd5e1", stripe: "#0284c7" },
+        { top: "#dc2626", mid: "#dc2626", bot: "#b91c1c", boxTop: "#f1f5f9", boxBot: "#cbd5e1", stripe: "#dc2626" },
+        { top: "#0284c7", mid: "#0284c7", bot: "#0369a1", boxTop: "#ffffff", boxBot: "#e2e8f0", stripe: "#f59e0b" },
       ],
     },
     {
@@ -1717,9 +1314,9 @@
       wheelR: 5.4,
       axles: [-12, 12],
       colors: [
-        { top: "#f8fafc", mid: "#cbd5e1", bot: "#475569", jacket: "#0284c7", helmet: "#f8fafc" },
-        { top: "#ef4444", mid: "#dc2626", bot: "#7f1d1d", jacket: "#1e293b", helmet: "#ef4444" },
-        { top: "#0f172a", mid: "#1e293b", bot: "#020617", jacket: "#10b981", helmet: "#facc15" },
+        { top: "#f8fafc", mid: "#f8fafc", bot: "#cbd5e1", jacket: "#0284c7", helmet: "#f8fafc" },
+        { top: "#ef4444", mid: "#ef4444", bot: "#b91c1c", jacket: "#334155", helmet: "#ef4444" },
+        { top: "#1e293b", mid: "#1e293b", bot: "#0f172a", jacket: "#10b981", helmet: "#facc15" },
       ],
     },
     {
@@ -1729,13 +1326,11 @@
       wheelR: WHEEL_RADIUS,
       axles: [-185, 215],
       colors: [
-        { top: "#ffffff", mid: "#f1f5f9", bot: "#cbd5e1", skirt: "#94a3b8" }, // Putih polos
-        { top: "#38bdf8", mid: "#0284c7", bot: "#0369a1", skirt: "#075985" }, // Biru polos
-        { top: "#facc15", mid: "#eab308", bot: "#ca8a04", skirt: "#854d0e" }, // Kuning polos
-        { top: "#4ade80", mid: "#16a34a", bot: "#15803d", skirt: "#14532d" }, // Hijau polos
-        { top: "#f87171", mid: "#dc2626", bot: "#b91c1c", skirt: "#7f1d1d" }, // Merah polos
-        { top: "#c084fc", mid: "#9333ea", bot: "#7e22ce", skirt: "#581c87" }, // Ungu polos
-        { top: "#94a3b8", mid: "#64748b", bot: "#475569", skirt: "#334155" }, // Abu-abu polos
+        { top: "#f8fafc", mid: "#f8fafc", bot: "#cbd5e1", skirt: "#cbd5e1" },
+        { top: "#0284c7", mid: "#0284c7", bot: "#0369a1", skirt: "#0369a1" },
+        { top: "#eab308", mid: "#eab308", bot: "#ca8a04", skirt: "#ca8a04" },
+        { top: "#16a34a", mid: "#16a34a", bot: "#15803d", skirt: "#15803d" },
+        { top: "#dc2626", mid: "#dc2626", bot: "#b91c1c", skirt: "#b91c1c" },
       ],
     },
   ];
@@ -1752,10 +1347,10 @@
       g.scale(-1, 1);
     }
 
-    // Contact shadow
-    g.fillStyle = "rgba(9, 13, 22, 0.42)";
+    // Contact shadow lembut
+    g.fillStyle = "rgba(15, 23, 42, 0.28)";
     g.beginPath();
-    g.ellipse(0, 0, m.halfLen + 2, m.type === "truck" ? 3.8 : 2.8, 0, 0, Math.PI * 2);
+    g.ellipse(0, 0, m.halfLen + 2, m.type === "truck" ? 3.5 : 2.5, 0, 0, Math.PI * 2);
     g.fill();
 
     // Suspension pitch
@@ -1769,9 +1364,8 @@
       g.save();
       g.scale(s, s);
 
-      // Ruang roda gelap
       [-185, 215].forEach((ax) => {
-        g.fillStyle = "#090d16";
+        g.fillStyle = "#0f172a";
         g.beginPath();
         g.arc(ax, ARCH_CENTER_Y, ARCH_RADIUS, Math.PI * 0.92, Math.PI * 2.08, false);
         g.lineTo(ax + ARCH_RADIUS, -16);
@@ -1780,29 +1374,14 @@
         g.fill();
       });
 
-      // AC atap polos sewarna bodi
       g.fillStyle = pal.mid;
       g.beginPath();
-      g.moveTo(-110, -206);
-      g.lineTo(-92, -218);
-      g.lineTo(128, -218);
-      g.lineTo(148, -206);
-      g.closePath();
+      g.roundRect(-105, -216, 245, 12, [5, 5, 0, 0]);
       g.fill();
-      g.strokeStyle = pal.skirt || pal.bot;
-      g.lineWidth = 2;
-      g.stroke();
 
-      // Bodi utama bus warna polos bersih tanpa corak/tulisan
-      const plainGrad = g.createLinearGradient(0, -206, 0, -20);
-      plainGrad.addColorStop(0.0, pal.top);
-      plainGrad.addColorStop(0.55, pal.mid);
-      plainGrad.addColorStop(1.0, pal.bot);
-      g.fillStyle = plainGrad;
       traceBusBodyPath(g);
       g.fill();
 
-      // Side skirt bawah polos
       g.save();
       traceBusBodyPath(g);
       g.clip();
@@ -1810,28 +1389,7 @@
       g.fillRect(-410, -34, 820, 18);
       g.restore();
 
-      g.lineWidth = 3;
-      g.strokeStyle = "#1e293b";
-      traceBusBodyPath(g);
-      g.stroke();
-
-      // Fender roda
-      [-185, 215].forEach((ax) => {
-        g.strokeStyle = "#1e293b";
-        g.lineWidth = 5;
-        g.beginPath();
-        g.arc(ax, ARCH_CENTER_Y, ARCH_RADIUS, Math.PI - ARCH_START_ANG, ARCH_START_ANG, false);
-        g.stroke();
-      });
-
-      // Kaca jendela samping & depan gelap elegan
-      const glassGrad = g.createLinearGradient(0, -188, 0, -110);
-      glassGrad.addColorStop(0, "#090d16");
-      glassGrad.addColorStop(0.6, "#1e293b");
-      glassGrad.addColorStop(1, "#0f172a");
-
-      // Jendela penumpang
-      g.fillStyle = glassGrad;
+      g.fillStyle = "#1e293b";
       g.beginPath();
       g.moveTo(-368, -184);
       g.lineTo(286, -184);
@@ -1840,14 +1398,6 @@
       g.closePath();
       g.fill();
 
-      // Pilar kaca hitam tipis
-      g.fillStyle = "rgba(9, 13, 22, 0.88)";
-      for (let px = -290; px <= 230; px += 74) {
-        g.fillRect(px, -186, 5, 74);
-      }
-
-      // Kaca depan
-      g.fillStyle = glassGrad;
       g.beginPath();
       g.moveTo(296, -186);
       g.lineTo(366, -186);
@@ -1856,19 +1406,6 @@
       g.closePath();
       g.fill();
 
-      // Spion tanduk polos
-      g.strokeStyle = "#1e293b";
-      g.lineWidth = 4;
-      g.beginPath();
-      g.moveTo(366, -172);
-      g.quadraticCurveTo(406, -180, 412, -148);
-      g.stroke();
-      g.fillStyle = pal.mid;
-      g.beginPath();
-      g.roundRect(405, -153, 13, 32, 5);
-      g.fill();
-
-      // Lampu depan & belakang NPC Bus
       g.fillStyle = lampsOn ? "#ffffff" : "#cbd5e1";
       g.beginPath();
       g.arc(389, -49, 5, 0, Math.PI * 2);
@@ -1877,397 +1414,143 @@
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const beamReach = 240;
-        const beam = g.createLinearGradient(397, -46, 397 + beamReach, -12);
-        beam.addColorStop(0.0, "rgba(254, 252, 232, 0.24)");
-        beam.addColorStop(1.0, "rgba(224, 242, 254, 0.0)");
-        g.fillStyle = beam;
+        const npcBusGlow = g.createRadialGradient(391, -49, 2, 391, -49, 44);
+        npcBusGlow.addColorStop(0, "rgba(254, 249, 195, 0.72)");
+        npcBusGlow.addColorStop(0.45, "rgba(254, 249, 195, 0.24)");
+        npcBusGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
+        g.fillStyle = npcBusGlow;
         g.beginPath();
-        g.moveTo(397, -51);
-        g.lineTo(397 + beamReach, -32);
-        g.lineTo(397 + beamReach, 4);
-        g.lineTo(397, -34);
-        g.closePath();
+        g.arc(391, -49, 44, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
 
       g.fillStyle = car.braking ? "#ff2a2a" : lampsOn ? "#f43f5e" : "#991b1b";
       g.beginPath();
-      g.roundRect(-397, -76, 11, 34, 4);
+      g.roundRect(-397, -76, 10, 34, 4);
       g.fill();
 
       if (car.braking || lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        g.fillStyle = car.braking ? "rgba(255, 42, 42, 0.45)" : "rgba(244, 63, 94, 0.22)";
+        const tGrad = g.createRadialGradient(-395, -59, 2, -395, -59, car.braking ? 28 : 16);
+        tGrad.addColorStop(0, car.braking ? "rgba(255, 42, 42, 0.65)" : "rgba(244, 63, 94, 0.32)");
+        tGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
+        g.fillStyle = tGrad;
         g.beginPath();
-        g.arc(-395, -59, car.braking ? 18 : 11, 0, Math.PI * 2);
+        g.arc(-395, -59, car.braking ? 28 : 16, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
 
       g.restore();
     } else if (m.type === "motorcycle") {
-      // Pengendara motor NPC + motor matic/bebek
-      g.fillStyle = "#1e293b";
+      g.fillStyle = pal.mid;
       g.beginPath();
-      g.moveTo(-10, -8);
-      g.lineTo(-2, -18);
-      g.lineTo(8, -14);
-      g.lineTo(13, -7);
-      g.closePath();
+      g.roundRect(-13, -12, 26, 6, 3);
       g.fill();
 
-      const mGrad = g.createLinearGradient(0, -18, 0, -5);
-      mGrad.addColorStop(0, pal.top);
-      mGrad.addColorStop(0.55, pal.mid);
-      mGrad.addColorStop(1, pal.bot);
-      g.fillStyle = mGrad;
-      g.beginPath();
-      g.moveTo(-13, -8);
-      g.lineTo(-5, -13);
-      g.lineTo(6, -13);
-      g.lineTo(14, -9);
-      g.lineTo(11, -6);
-      g.lineTo(-11, -6);
-      g.closePath();
-      g.fill();
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 1.1;
-      g.stroke();
-
-      // Stang & spion
-      g.strokeStyle = "#cbd5e1";
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.moveTo(6, -13);
-      g.lineTo(9, -20);
-      g.stroke();
-
-      // Kaki & badan pengendara
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 2.4;
-      g.lineCap = "round";
-      g.beginPath();
-      g.moveTo(-2, -13);
-      g.lineTo(2, -7);
-      g.stroke();
+      g.fillStyle = "#334155";
+      g.fillRect(6, -18, 2.5, 7);
 
       g.fillStyle = pal.jacket || "#0284c7";
       g.beginPath();
-      g.roundRect(-7, -25, 10, 12, 3);
+      g.roundRect(-6, -24, 9, 12, 3.5);
       g.fill();
 
-      // Helm
       g.fillStyle = pal.helmet || "#f8fafc";
       g.beginPath();
-      g.arc(-1, -29, 4.8, 0, Math.PI * 2);
+      g.arc(-1, -28, 4.5, 0, Math.PI * 2);
       g.fill();
-      g.fillStyle = "#0f172a";
-      g.fillRect(1.2, -30, 3.2, 2.2);
 
-      // Lampu depan & belakang motor (serasi siang & malam)
       g.fillStyle = "#fef9c3";
       g.beginPath();
-      g.arc(14, -10, 1.9, 0, Math.PI * 2);
+      g.arc(13, -10, 1.8, 0, Math.PI * 2);
       g.fill();
 
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const mBeam = g.createLinearGradient(14, -10, 66, -8);
-        mBeam.addColorStop(0, "rgba(254, 249, 195, 0.58)");
-        mBeam.addColorStop(1, "rgba(254, 249, 195, 0.0)");
-        g.fillStyle = mBeam;
+        const mGlow = g.createRadialGradient(13, -10, 1, 13, -10, 13);
+        mGlow.addColorStop(0, "rgba(254, 249, 195, 0.75)");
+        mGlow.addColorStop(0.5, "rgba(254, 249, 195, 0.25)");
+        mGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
+        g.fillStyle = mGlow;
         g.beginPath();
-        g.moveTo(14, -12);
-        g.lineTo(66, -20);
-        g.lineTo(66, -1);
-        g.lineTo(14, -8.5);
-        g.closePath();
+        g.arc(13, -10, 13, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
 
       g.fillStyle = car.braking ? "#ff2a2a" : lampsOn ? "#f43f5e" : "#b91c1c";
       g.beginPath();
-      g.arc(-14, -11, 1.7, 0, Math.PI * 2);
+      g.arc(-13, -10, 1.8, 0, Math.PI * 2);
       g.fill();
-
-      if (car.braking || lampsOn) {
-        g.save();
-        g.globalCompositeOperation = "lighter";
-        g.fillStyle = car.braking ? "rgba(255, 42, 42, 0.52)" : "rgba(244, 63, 94, 0.28)";
-        g.beginPath();
-        g.arc(-14, -11, car.braking ? 7.5 : 5, 0, Math.PI * 2);
-        g.fill();
-        g.restore();
-      }
     } else if (m.type === "truck") {
-      const archR = m.wheelR + 2.6;
-
+      const archR = m.wheelR + 2.4;
       m.axles.forEach((ax) => {
-        g.fillStyle = "#090d16";
+        g.fillStyle = "#0f172a";
         g.beginPath();
         g.arc(ax, -m.wheelR, archR, Math.PI * 0.94, Math.PI * 2.06, false);
         g.fill();
       });
 
-      g.fillStyle = "#1e293b";
-      g.fillRect(-115, -17, 226, 7);
-
-      g.fillStyle = "#0f172a";
-      g.fillRect(-97, -16, 3.5, 13);
-      g.fillRect(-45, -16, 3, 12);
-
-      g.fillStyle = "#475569";
-      g.beginPath();
-      g.roundRect(-26, -17, 36, 9.5, 2.5);
-      g.fill();
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 1.1;
-      g.stroke();
-      g.fillStyle = "#0f172a";
-      g.fillRect(-19, -17, 2, 9.5);
-      g.fillRect(-2, -17, 2, 9.5);
-
       g.fillStyle = "#334155";
-      g.beginPath();
-      g.roundRect(16, -16, 18, 7, 3);
-      g.fill();
-
-      g.fillStyle = "#e2e8f0";
-      g.fillRect(-36, -10.5, 92, 2.2);
-      g.fillRect(-36, -7.2, 92, 2.0);
+      g.fillRect(-115, -17, 226, 7);
 
       const boxX = -118;
       const boxW = 162;
       const boxTop = -64;
-      const boxBottom = -17;
-      const boxH = boxBottom - boxTop;
-
-      const boxGrad = g.createLinearGradient(0, boxTop, 0, boxBottom);
-      boxGrad.addColorStop(0.0, pal.boxTop || "#ffffff");
-      boxGrad.addColorStop(0.72, pal.boxBot || "#e2e8f0");
-      boxGrad.addColorStop(1.0, "#94a3b8");
-
-      g.fillStyle = boxGrad;
+      const boxH = 47;
+      g.fillStyle = pal.boxTop || "#f8fafc";
       g.beginPath();
-      g.roundRect(boxX, boxTop, boxW, boxH, [3, 3, 2, 2]);
+      g.roundRect(boxX, boxTop, boxW, boxH, 3);
       g.fill();
 
       g.fillStyle = pal.stripe || "#0284c7";
-      g.fillRect(boxX + 1, -38, boxW - 2, 5.5);
-      g.fillStyle = "#facc15";
-      g.fillRect(boxX + 1, -39.5, boxW - 2, 1.5);
+      g.fillRect(boxX, -38, boxW, 5);
 
-      g.strokeStyle = "rgba(71, 85, 105, 0.32)";
-      g.lineWidth = 1.1;
-      for (let rx = boxX + 14; rx <= boxX + boxW - 12; rx += 14) {
-        g.beginPath();
-        g.moveTo(rx, boxTop + 3);
-        g.lineTo(rx, boxBottom - 3);
-        g.stroke();
-      }
-
-      for (let tx = boxX + 4; tx < boxX + boxW - 8; tx += 12) {
-        g.fillStyle = (Math.abs(tx) / 12) % 2 === 0 ? "#ef4444" : "#f8fafc";
-        g.fillRect(tx, boxBottom - 2.6, 6, 2.4);
-      }
-
-      g.strokeStyle = "#1e293b";
-      g.lineWidth = 1.7;
-      g.beginPath();
-      g.roundRect(boxX, boxTop, boxW, boxH, [3, 3, 2, 2]);
-      g.stroke();
-
-      g.fillStyle = "#64748b";
-      g.fillRect(boxX - 1.5, boxTop + 6, 2.5, 5);
-      g.fillRect(boxX - 1.5, boxBottom - 11, 2.5, 5);
-
-      g.fillStyle = "#0f172a";
-      g.beginPath();
-      g.roundRect(44.5, -62, 3.5, 44, 1);
-      g.fill();
-
-      const cabGrad = g.createLinearGradient(0, -62.5, 0, -7);
-      cabGrad.addColorStop(0.0, pal.top);
-      cabGrad.addColorStop(0.55, pal.mid);
-      cabGrad.addColorStop(1.0, pal.bot);
-
-      g.fillStyle = cabGrad;
+      g.fillStyle = pal.mid;
       g.beginPath();
       g.moveTo(48, -11);
-      g.lineTo(48, -58.5);
-      g.quadraticCurveTo(48, -62.5, 53, -62.5);
-      g.lineTo(106, -62.5);
-      g.quadraticCurveTo(111.5, -62.0, 113.5, -54);
-      g.lineTo(117.5, -31);
-      g.lineTo(118, -15);
-      g.lineTo(117, -8);
-      g.lineTo(96.5, -8);
+      g.lineTo(48, -58);
+      g.quadraticCurveTo(48, -62, 54, -62);
+      g.lineTo(106, -62);
+      g.quadraticCurveTo(112, -62, 114, -52);
+      g.lineTo(118, -30);
+      g.lineTo(118, -10);
+      g.lineTo(96, -10);
       g.arc(82, -m.wheelR, archR, 0, Math.PI, true);
       g.lineTo(48, -11);
       g.closePath();
       g.fill();
 
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 1.7;
-      g.stroke();
-
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 2.6;
-      g.beginPath();
-      g.arc(82, -m.wheelR, archR, Math.PI, 0, false);
-      g.stroke();
-
-      g.fillStyle = "#0f172a";
-      g.beginPath();
-      g.moveTo(104, -62.5);
-      g.lineTo(117, -60.5);
-      g.lineTo(115.5, -55);
-      g.lineTo(106, -56.5);
-      g.closePath();
-      g.fill();
-
-      g.fillStyle = "#fbbf24";
-      g.fillRect(108, -61.5, 4, 2);
-
-      const glassGrad = g.createLinearGradient(0, -57, 0, -32);
-      glassGrad.addColorStop(0, "#090d16");
-      glassGrad.addColorStop(1, "#1e293b");
-
-      g.fillStyle = glassGrad;
-      g.beginPath();
-      g.moveTo(109, -56);
-      g.lineTo(112.5, -55);
-      g.lineTo(116.5, -32);
-      g.lineTo(111, -32);
-      g.closePath();
-      g.fill();
-
-      g.fillStyle = "rgba(186, 230, 253, 0.28)";
-      g.beginPath();
-      g.moveTo(110.5, -55);
-      g.lineTo(112.5, -54.5);
-      g.lineTo(115.5, -33);
-      g.lineTo(113.5, -33);
-      g.closePath();
-      g.fill();
-
-      g.fillStyle = glassGrad;
-      g.beginPath();
-      g.moveTo(67, -56);
-      g.lineTo(105, -56);
-      g.lineTo(107, -31);
-      g.lineTo(88, -31);
-      g.lineTo(82, -35);
-      g.lineTo(67, -35);
-      g.closePath();
-      g.fill();
-
-      g.fillStyle = "rgba(186, 230, 253, 0.18)";
-      g.beginPath();
-      g.moveTo(86, -55.5);
-      g.lineTo(95, -55.5);
-      g.lineTo(91, -31.5);
-      g.lineTo(82, -35);
-      g.closePath();
-      g.fill();
-
-      g.fillStyle = "#1e293b";
-      for (let vy = -53; vy <= -40; vy += 4) {
-        g.fillRect(54, vy, 8, 2);
-      }
-
-      g.strokeStyle = "rgba(15, 23, 42, 0.65)";
-      g.lineWidth = 1.2;
-      g.beginPath();
-      g.moveTo(64, -58);
-      g.lineTo(106, -58);
-      g.lineTo(109, -30);
-      g.lineTo(101, -21);
-      g.lineTo(64, -21);
-      g.closePath();
-      g.stroke();
-
-      g.fillStyle = "#0f172a";
-      g.fillRect(67.5, -29, 2.5, 6.5);
-      g.strokeStyle = "#cbd5e1";
-      g.lineWidth = 1.4;
-      g.beginPath();
-      g.moveTo(61, -46);
-      g.lineTo(61, -26);
-      g.stroke();
-
-      g.fillStyle = "#0f172a";
-      g.fillRect(97, -19.5, 9, 2.5);
-      g.fillRect(99, -14.5, 9, 2.5);
-
-      g.fillStyle = "#0f172a";
-      g.beginPath();
-      g.roundRect(111.5, -29, 5.5, 13, 1.5);
-      g.fill();
-      g.strokeStyle = "#64748b";
-      g.lineWidth = 0.9;
-      for (let gy = -26.5; gy <= -18.5; gy += 2.6) {
-        g.beginPath();
-        g.moveTo(112, gy);
-        g.lineTo(116.5, gy);
-        g.stroke();
-      }
-
       g.fillStyle = "#1e293b";
       g.beginPath();
-      g.roundRect(106, -15, 13.5, 7.5, 2);
-      g.fill();
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 1.1;
-      g.stroke();
-
-      g.strokeStyle = "#0f172a";
-      g.lineWidth = 1.6;
-      g.beginPath();
-      g.moveTo(107, -53);
-      g.lineTo(122, -52);
-      g.lineTo(122, -39);
-      g.lineTo(109, -39);
-      g.stroke();
-      g.fillStyle = "#1e293b";
-      g.beginPath();
-      g.roundRect(119.5, -52.5, 4, 14, 1.5);
+      g.moveTo(68, -55);
+      g.lineTo(106, -55);
+      g.lineTo(110, -32);
+      g.lineTo(68, -34);
+      g.closePath();
       g.fill();
 
-      const hx = 117.5;
+      const hx = 117;
       g.fillStyle = "#fef9c3";
       g.beginPath();
-      g.roundRect(hx - 2.5, -13.5, 4.5, 3.8, 1);
+      g.roundRect(hx - 3, -14, 4.5, 4, 1.5);
       g.fill();
 
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const beamLen = 128;
-        const beam = g.createLinearGradient(hx, -11.5, hx + beamLen, -10);
-        beam.addColorStop(0, "rgba(254, 249, 195, 0.64)");
-        beam.addColorStop(1, "rgba(254, 249, 195, 0.0)");
-        g.fillStyle = beam;
+        const tGlow = g.createRadialGradient(hx - 1, -12, 1, hx - 1, -12, 18);
+        tGlow.addColorStop(0, "rgba(254, 249, 195, 0.75)");
+        tGlow.addColorStop(0.5, "rgba(254, 249, 195, 0.25)");
+        tGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
+        g.fillStyle = tGlow;
         g.beginPath();
-        g.moveTo(hx, -14.5);
-        g.lineTo(hx + beamLen, -30);
-        g.lineTo(hx + beamLen, 3);
-        g.lineTo(hx, -9.5);
-        g.closePath();
+        g.arc(hx - 1, -12, 18, 0, Math.PI * 2);
         g.fill();
-
-        // Marker LED samping box truk saat malam/hujan
-        [-95, -40, 15].forEach((mx) => {
-          g.fillStyle = "rgba(250, 204, 21, 0.78)";
-          g.beginPath();
-          g.arc(mx, -18, 2.2, 0, Math.PI * 2);
-          g.fill();
-        });
         g.restore();
       }
 
@@ -2280,9 +1563,12 @@
       if (car.braking || lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        g.fillStyle = car.braking ? "rgba(255, 42, 42, 0.56)" : "rgba(244, 63, 94, 0.30)";
+        const rGrad = g.createRadialGradient(tx, -13, 1, tx, -13, car.braking ? 16 : 10);
+        rGrad.addColorStop(0, car.braking ? "rgba(255, 42, 42, 0.70)" : "rgba(244, 63, 94, 0.35)");
+        rGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
+        g.fillStyle = rGrad;
         g.beginPath();
-        g.arc(tx, -13, car.braking ? 13 : 8.5, 0, Math.PI * 2);
+        g.arc(tx, -13, car.braking ? 16 : 10, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
@@ -2303,19 +1589,14 @@
       const baseHalfLen = m.halfLen / s;
 
       m.axles.forEach((ax) => {
-        g.fillStyle = "#090d16";
+        g.fillStyle = "#0f172a";
         g.beginPath();
         g.arc(ax, -baseWheelR, baseWheelR + 1.8, Math.PI, 0, false);
         g.fill();
       });
 
-      const bodyGrad = g.createLinearGradient(0, -34, 0, -5);
-      bodyGrad.addColorStop(0, pal.top);
-      bodyGrad.addColorStop(0.55, pal.mid);
-      bodyGrad.addColorStop(1, pal.bot);
-
+      g.fillStyle = pal.mid;
       if (m.type === "sedan") {
-        g.fillStyle = bodyGrad;
         g.beginPath();
         g.moveTo(-45, -6);
         g.lineTo(-46, -15);
@@ -2327,11 +1608,8 @@
         g.quadraticCurveTo(47, -10, 45, -6);
         g.closePath();
         g.fill();
-        g.strokeStyle = "#0f172a";
-        g.lineWidth = 1.2;
-        g.stroke();
 
-        g.fillStyle = "#0f172a";
+        g.fillStyle = "#1e293b";
         g.beginPath();
         g.moveTo(-29, -17);
         g.lineTo(-16, -24);
@@ -2339,11 +1617,7 @@
         g.lineTo(23, -17);
         g.closePath();
         g.fill();
-
-        g.fillStyle = pal.mid;
-        g.fillRect(-5, -24, 2.5, 7);
       } else if (m.type === "mpv") {
-        g.fillStyle = bodyGrad;
         g.beginPath();
         g.moveTo(-48, -6);
         g.lineTo(-49, -19);
@@ -2354,11 +1628,8 @@
         g.quadraticCurveTo(50, -10, 48, -6);
         g.closePath();
         g.fill();
-        g.strokeStyle = "#0f172a";
-        g.lineWidth = 1.2;
-        g.stroke();
 
-        g.fillStyle = "#0f172a";
+        g.fillStyle = "#1e293b";
         g.beginPath();
         g.moveTo(-43, -19);
         g.lineTo(-39, -27);
@@ -2366,12 +1637,7 @@
         g.lineTo(27, -18);
         g.closePath();
         g.fill();
-
-        g.fillStyle = pal.mid;
-        g.fillRect(-23, -27, 2.5, 8.5);
-        g.fillRect(-3, -27, 2.5, 8.5);
       } else {
-        g.fillStyle = bodyGrad;
         g.beginPath();
         g.moveTo(-50, -7);
         g.lineTo(-51, -21);
@@ -2382,18 +1648,8 @@
         g.quadraticCurveTo(52, -11, 50, -7);
         g.closePath();
         g.fill();
-        g.strokeStyle = "#0f172a";
-        g.lineWidth = 1.2;
-        g.stroke();
 
-        g.strokeStyle = "#cbd5e1";
-        g.lineWidth = 1.5;
-        g.beginPath();
-        g.moveTo(-40, -32.5);
-        g.lineTo(11, -32.5);
-        g.stroke();
-
-        g.fillStyle = "#0f172a";
+        g.fillStyle = "#1e293b";
         g.beginPath();
         g.moveTo(-44, -20);
         g.lineTo(-40, -29);
@@ -2401,10 +1657,6 @@
         g.lineTo(27, -19);
         g.closePath();
         g.fill();
-
-        g.fillStyle = pal.mid;
-        g.fillRect(-24, -29, 3, 9.5);
-        g.fillRect(-3, -29, 3, 9.5);
       }
 
       const hx = baseHalfLen - 2;
@@ -2416,17 +1668,13 @@
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const beamLen = 92;
-        const beam = g.createLinearGradient(hx, -11.5, hx + beamLen, -10);
-        beam.addColorStop(0, "rgba(254, 249, 195, 0.60)");
-        beam.addColorStop(1, "rgba(254, 249, 195, 0.0)");
-        g.fillStyle = beam;
+        const cGlow = g.createRadialGradient(hx, -11.5, 1, hx, -11.5, 14);
+        cGlow.addColorStop(0, "rgba(254, 249, 195, 0.75)");
+        cGlow.addColorStop(0.5, "rgba(254, 249, 195, 0.24)");
+        cGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
+        g.fillStyle = cGlow;
         g.beginPath();
-        g.moveTo(hx, -13.5);
-        g.lineTo(hx + beamLen, -26);
-        g.lineTo(hx + beamLen, 0);
-        g.lineTo(hx, -9.5);
-        g.closePath();
+        g.arc(hx, -11.5, 14, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
@@ -2440,9 +1688,12 @@
       if (car.braking || lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        g.fillStyle = car.braking ? "rgba(255, 42, 42, 0.52)" : "rgba(244, 63, 94, 0.28)";
+        const crGrad = g.createRadialGradient(tx, -12, 1, tx, -12, car.braking ? 13 : 8);
+        crGrad.addColorStop(0, car.braking ? "rgba(255, 42, 42, 0.68)" : "rgba(244, 63, 94, 0.34)");
+        crGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
+        g.fillStyle = crGrad;
         g.beginPath();
-        g.arc(tx, -12, car.braking ? 10 : 6.5, 0, Math.PI * 2);
+        g.arc(tx, -12, car.braking ? 13 : 8, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
@@ -2541,9 +1792,9 @@
   }
 
   const BIOME_PALETTES = [
-    { top: [21, 128, 61], body: [5, 46, 22] },
     { top: [77, 124, 15], body: [54, 83, 20] },
-    { top: [71, 85, 105], body: [30, 41, 59] },
+    { top: [101, 163, 13], body: [63, 98, 18] },
+    { top: [100, 116, 139], body: [51, 65, 85] },
   ];
 
   function getBiomeColors(wx) {
@@ -2615,6 +1866,16 @@
   }
   resetBusStops();
 
+  const bus = {
+    x: START_X,
+    y: 67,
+    angle: 0,
+    pitch: 0,
+    rearAngle: 0,
+    frontAngle: 0,
+    halfLen: 118,
+  };
+
   function getCurrentRegionLabel(wx) {
     if (wx <= START_X + 260) return "Pekuncen";
     ensureBusStopsUpTo(wx + 30000);
@@ -2638,12 +1899,12 @@
     ctx.save();
     ctx.translate(START_X, bayRoad.y);
     ctx.rotate(bayRoad.angle);
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = "rgba(250, 204, 21, 0.85)";
+    ctx.lineWidth = 2;
     ctx.setLineDash([10, 7]);
     ctx.strokeRect(-145, -10, 290, 22);
     ctx.setLineDash([]);
-    ctx.fillStyle = "rgba(250, 204, 21, 0.35)";
+    ctx.fillStyle = "rgba(250, 204, 21, 0.45)";
     ctx.font = "600 8.5px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -2656,45 +1917,39 @@
     ctx.rotate(gRoad.angle * 0.45);
 
     if (lampsOn) {
-      const gGlow = ctx.createRadialGradient(0, -45, 8, 0, -25, 140);
-      gGlow.addColorStop(0, "rgba(254, 240, 138, 0.42)");
-      gGlow.addColorStop(1, "rgba(254, 240, 138, 0.0)");
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      const gGlow = ctx.createRadialGradient(0, -35, 10, 0, -35, 145);
+      gGlow.addColorStop(0, "rgba(254, 249, 195, 0.28)");
+      gGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
       ctx.fillStyle = gGlow;
       ctx.beginPath();
-      ctx.arc(0, -35, 140, 0, Math.PI * 2);
+      ctx.arc(0, -35, 145, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
     }
 
-    // Lantai garasi & bangunan utama
-    ctx.fillStyle = "#475569";
+    // Lantai & bangunan garasi flat 2D minimalis
+    ctx.fillStyle = "#64748b";
     ctx.fillRect(-135, -6, 270, 8);
 
-    ctx.fillStyle = "#1e293b";
+    ctx.fillStyle = "#334155";
     ctx.fillRect(-118, -74, 236, 68);
-    ctx.strokeStyle = "#94a3b8";
-    ctx.lineWidth = 2;
-    ctx.strokeRect(-118, -74, 236, 68);
 
-    // Atap kanopi merah BMS Trans
-    ctx.fillStyle = "#b91c1c";
+    // Atap kanopi merah BMS Trans datar
+    ctx.fillStyle = "#dc2626";
     ctx.beginPath();
     ctx.moveTo(-132, -74);
-    ctx.lineTo(0, -96);
+    ctx.lineTo(0, -95);
     ctx.lineTo(132, -74);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 2;
-    ctx.stroke();
 
-    // Papan nama Garasi Pekuncen
+    // Papan nama Garasi Pekuncen datar
     ctx.fillStyle = "#0f172a";
     ctx.beginPath();
-    ctx.roundRect(-104, -68, 208, 20, 5);
+    ctx.roundRect(-104, -68, 208, 20, 4);
     ctx.fill();
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
 
     ctx.fillStyle = "#facc15";
     ctx.font = "600 8.5px system-ui, sans-serif";
@@ -2702,26 +1957,68 @@
     ctx.textBaseline = "middle";
     ctx.fillText("GARASI BMS TRANS • PEKUNCEN", 0, -58);
 
-    // Pintu workshop & jendela samping
-    ctx.fillStyle = "#334155";
+    // Pintu workshop & jendela flat
+    ctx.fillStyle = "#475569";
     ctx.fillRect(-88, -40, 68, 34);
+    ctx.fillStyle = "#64748b";
     for (let py = -35; py <= -12; py += 7) {
-      ctx.fillStyle = "#64748b";
-      ctx.fillRect(-85, py, 62, 4);
+      ctx.fillRect(-85, py, 62, 3.5);
     }
 
-    ctx.fillStyle = lampsOn ? "#fde047" : "#bae6fd";
+    ctx.fillStyle = lampsOn ? "#fef08a" : "#bae6fd";
     ctx.fillRect(-4, -38, 36, 18);
     ctx.fillRect(44, -38, 48, 28);
 
     ctx.restore();
   }
 
+  // Karakter NPC Orang Flat 2D Minimalis
+  function drawFlatPerson(g, x, y, shirtColor, stride = 0, waveArm = 0) {
+    g.save();
+    g.translate(x, y);
+
+    g.fillStyle = "rgba(15, 23, 42, 0.24)";
+    g.beginPath();
+    g.ellipse(0, 0, 5, 1.8, 0, 0, Math.PI * 2);
+    g.fill();
+
+    g.strokeStyle = "#334155";
+    g.lineWidth = 2.4;
+    g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(-1.2, -11);
+    g.lineTo(-1.2 + stride, -1.2);
+    g.moveTo(1.2, -11);
+    g.lineTo(1.2 - stride, -1.2);
+    g.stroke();
+
+    g.fillStyle = shirtColor;
+    g.beginPath();
+    g.roundRect(-4.2, -23, 8.4, 12.5, 4);
+    g.fill();
+
+    if (waveArm !== 0) {
+      g.strokeStyle = shirtColor;
+      g.lineWidth = 2.4;
+      g.beginPath();
+      g.moveTo(3.5, -20);
+      g.lineTo(8, -25 + waveArm);
+      g.stroke();
+    }
+
+    g.fillStyle = "#fde68a";
+    g.beginPath();
+    g.arc(0, -27.5, 3.6, 0, Math.PI * 2);
+    g.fill();
+
+    g.restore();
+  }
+
   function drawSidewalkPedestrians(camX, viewW) {
     const step = 460;
     const firstSlot = Math.floor((camX - 240) / step);
     const lastSlot = Math.ceil((camX + viewW + 240) / step);
-    const shirtPalette = ["#38bdf8", "#f43f5e", "#a855f7", "#10b981", "#f59e0b", "#fb7185"];
+    const shirtPalette = ["#38bdf8", "#fb7185", "#a78bfa", "#34d399", "#fbbf24", "#f97316"];
 
     for (let slot = firstSlot; slot <= lastSlot; slot++) {
       const seedA = hashSeed(slot * 17 + 5);
@@ -2733,51 +2030,15 @@
       const px = baseX + Math.sin(simTime * (0.65 + hashSeed(slot * 13 + 7) * 0.45) + slot) * walkSpan;
       if (px < camX - 80 || px > camX + viewW + 80) continue;
 
-      // Posisi trotoar atas/kiri (-66)
       const roadInfo = getRoadAtX(px, -66);
       const colorIdx = Math.abs(slot) % shirtPalette.length;
-      const stride = Math.sin(simTime * 8.5 + slot * 1.7) * 2.8;
+      const stride = Math.sin(simTime * 8.5 + slot * 1.7) * 2.6;
 
       ctx.save();
       ctx.translate(px, roadInfo.y);
       ctx.rotate(roadInfo.angle);
       if (walkDir === -1) ctx.scale(-1, 1);
-
-      ctx.fillStyle = "rgba(15, 23, 42, 0.35)";
-      ctx.beginPath();
-      ctx.ellipse(0, -1, 5.5, 2.2, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Kaki berjalan di trotoar
-      ctx.strokeStyle = "#1e293b";
-      ctx.lineWidth = 2.3;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(-1, -12);
-      ctx.lineTo(-1 + stride, -2);
-      ctx.moveTo(1, -12);
-      ctx.lineTo(1 - stride, -2);
-      ctx.stroke();
-
-      // Baju & lengan
-      ctx.fillStyle = shirtPalette[colorIdx];
-      ctx.beginPath();
-      ctx.roundRect(-4.2, -23, 8.4, 12, 2.5);
-      ctx.fill();
-
-      ctx.strokeStyle = shirtPalette[colorIdx];
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(0, -20);
-      ctx.lineTo(0 - stride * 0.7, -13);
-      ctx.stroke();
-
-      // Kepala
-      ctx.fillStyle = "#fde68a";
-      ctx.beginPath();
-      ctx.arc(0.5, -27, 3.6, 0, Math.PI * 2);
-      ctx.fill();
-
+      drawFlatPerson(ctx, 0, 0, shirtPalette[colorIdx], stride, 0);
       ctx.restore();
     }
   }
@@ -2842,69 +2103,49 @@
       ctx.translate(tl.x, roadCenter.y);
       ctx.rotate(roadCenter.angle);
 
-      // 1. Garis Berhenti Putih Tebal (Stop Line)
+      // 1. Garis Berhenti Putih Flat
       ctx.fillStyle = "#f8fafc";
       ctx.fillRect(-62, -48, 6, 34);
       ctx.fillRect(56, 2, 6, 36);
 
-      // 2. Zebra Cross
+      // 2. Zebra Cross Flat
       const stripeW = 54;
       const stripeH = 7;
       for (let sy = -45; sy <= 33; sy += 13) {
-        ctx.fillStyle = "rgba(248, 250, 252, 0.88)";
+        ctx.fillStyle = "rgba(248, 250, 252, 0.90)";
         ctx.fillRect(-stripeW / 2, sy, stripeW, stripeH);
       }
 
-      // 3. Pejalan Kaki Menyeberang saat Lampu Merah
+      // 3. Pejalan Kaki Menyeberang Flat Minimalis saat Lampu Merah
       if (tl.state === "RED") {
         const redProgress = Math.min(1, (tl.cycleT - 13.5) / 9.5);
         const pedY = -52 + Math.sin(redProgress * Math.PI) * 86;
         const pedX = -8 + Math.sin(simTime * 5) * 2;
-
-        ctx.fillStyle = "rgba(15, 23, 42, 0.4)";
-        ctx.beginPath();
-        ctx.ellipse(pedX, pedY, 6, 2.5, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        const legSwing = Math.sin(simTime * 11) * 3;
-        ctx.fillStyle = "#1e293b";
-        ctx.fillRect(pedX - 3, pedY - 11 + legSwing * 0.4, 2.5, 11);
-        ctx.fillRect(pedX + 0.5, pedY - 11 - legSwing * 0.4, 2.5, 11);
-
-        ctx.fillStyle = "#f97316";
-        ctx.beginPath();
-        ctx.roundRect(pedX - 4.5, pedY - 23, 9, 13, 2.5);
-        ctx.fill();
-
-        ctx.fillStyle = "#fde68a";
-        ctx.beginPath();
-        ctx.arc(pedX, pedY - 27, 3.8, 0, Math.PI * 2);
-        ctx.fill();
+        const legSwing = Math.sin(simTime * 11) * 2.5;
+        drawFlatPerson(ctx, pedX, pedY, "#f97316", legSwing, 0);
       }
 
       ctx.restore();
 
-      // 4. Tiang & Box Lampu Merah
+      // 4. Tiang & Box Lampu Merah Flat Minimalis
       const poleRoad = getRoadAtX(tl.x - 52, -66);
       ctx.save();
       ctx.translate(tl.x - 52, poleRoad.y);
       ctx.rotate(poleRoad.angle * 0.3);
 
-      ctx.strokeStyle = "#cbd5e1";
-      ctx.lineWidth = 4;
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = "round";
       ctx.beginPath();
       ctx.moveTo(0, 0);
       ctx.lineTo(0, -86);
       ctx.lineTo(28, -86);
       ctx.stroke();
 
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = "#1e293b";
       ctx.beginPath();
       ctx.roundRect(14, -92, 16, 40, 4);
       ctx.fill();
-      ctx.strokeStyle = "#475569";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
 
       const lights = [
         { y: -83, active: tl.state === "RED", onCol: "#ef4444", offCol: "#450a0a", glow: "rgba(239, 68, 68, 0.55)" },
@@ -2919,12 +2160,169 @@
         ctx.fill();
 
         if (l.active) {
-          ctx.fillStyle = l.glow;
+          ctx.save();
+          ctx.globalCompositeOperation = "lighter";
+          const tlGlow = ctx.createRadialGradient(22, l.y, 1, 22, l.y, lampsOn ? 18 : 12);
+          tlGlow.addColorStop(0, l.glow);
+          tlGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+          ctx.fillStyle = tlGlow;
           ctx.beginPath();
-          ctx.arc(22, l.y, lampsOn ? 14 : 10, 0, Math.PI * 2);
+          ctx.arc(22, l.y, lampsOn ? 18 : 12, 0, Math.PI * 2);
           ctx.fill();
+          ctx.restore();
         }
       });
+
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 6D. TIANG LAMPU JALAN (PJU) & MEKANISME CAHAYA NEON REALISTIS
+  // =========================================================================
+  const STREETLIGHT_SPACING = 340;
+  const STREETLIGHT_OFFSET_X = 210;
+
+  function getStreetlightWorldInfo(slot) {
+    const poleX = slot * STREETLIGHT_SPACING + STREETLIGHT_OFFSET_X;
+    if (isNearAnyBusStop(poleX, 185)) return null;
+    const modTl = (((poleX - FIRST_TRAFFIC_LIGHT_X) % TRAFFIC_LIGHT_INTERVAL) + TRAFFIC_LIGHT_INTERVAL) % TRAFFIC_LIGHT_INTERVAL;
+    if (modTl < 130 || modTl > TRAFFIC_LIGHT_INTERVAL - 130) return null;
+
+    const { zoneA, zoneB, t } = getZoneBlend(poleX);
+    const zone = hashSeed(slot * 7 + 9) < t ? zoneB : zoneA;
+    // Di pegunungan agak jarang, di desa sedang, di perkotaan setiap slot terpasang
+    if (zone === 0 && hashSeed(slot * 11 + 5) < 0.35) return null;
+    if (zone === 1 && hashSeed(slot * 11 + 5) < 0.15) return null;
+
+    const roadBase = getRoadAtX(poleX, -67);
+    const tilt = roadBase.angle * 0.22;
+    const poleH = zone === 2 ? 96 : 88;
+    const armReach = 22;
+
+    // Koordinat ujung kap lampu neon di world-space
+    const localTipX = armReach;
+    const localTipY = -poleH - 2;
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+    const lampX = poleX + localTipX * cosT - localTipY * sinT;
+    const lampY = roadBase.y + localTipX * sinT + localTipY * cosT;
+
+    // Variasi suhu warna neon realistis (Cool White LED / Cyan Neon / Warm Sodium Neon)
+    const colorSeed = hashSeed(slot * 19 + 3);
+    let palette;
+    if (zone === 2 && colorSeed > 0.62) {
+      // Cool Ice-Blue Neon LED Perkotaan
+      palette = {
+        tubeCore: "#ffffff",
+        tubeEdge: "#7dd3fc",
+        glowInner: "rgba(224, 242, 254, 0.96)",
+        glowMid: "rgba(56, 189, 248, 0.48)",
+        glowOuter: "rgba(14, 165, 233, 0)",
+        beamTop: "rgba(186, 230, 253, 0.34)",
+        beamMid: "rgba(56, 189, 248, 0.13)",
+        roadReflect: "rgba(56, 189, 248, 0.28)",
+      };
+    } else if (zone === 1 && colorSeed < 0.45) {
+      // Warm Amber / Golden Neon Pedesaan
+      palette = {
+        tubeCore: "#fffbeb",
+        tubeEdge: "#fde047",
+        glowInner: "rgba(254, 249, 195, 0.96)",
+        glowMid: "rgba(250, 204, 21, 0.46)",
+        glowOuter: "rgba(234, 179, 8, 0)",
+        beamTop: "rgba(254, 240, 138, 0.34)",
+        beamMid: "rgba(250, 204, 21, 0.13)",
+        roadReflect: "rgba(250, 204, 21, 0.26)",
+      };
+    } else {
+      // Crisp Daylight-White Neon Tube PJU Modern
+      palette = {
+        tubeCore: "#ffffff",
+        tubeEdge: "#bae6fd",
+        glowInner: "rgba(255, 255, 255, 0.96)",
+        glowMid: "rgba(125, 211, 252, 0.46)",
+        glowOuter: "rgba(56, 189, 248, 0)",
+        beamTop: "rgba(240, 249, 255, 0.36)",
+        beamMid: "rgba(186, 230, 253, 0.14)",
+        roadReflect: "rgba(186, 230, 253, 0.28)",
+      };
+    }
+
+    return {
+      slot,
+      poleX,
+      baseY: roadBase.y,
+      roadCenterY: roadBase.rawY,
+      tilt,
+      poleH,
+      armReach,
+      lampX,
+      lampY,
+      zone,
+      palette,
+    };
+  }
+
+  function drawStreetlightPoles(camX, viewW, lampsOn) {
+    const firstSlot = Math.floor((camX - 240) / STREETLIGHT_SPACING);
+    const lastSlot = Math.ceil((camX + viewW + 240) / STREETLIGHT_SPACING);
+
+    for (let slot = firstSlot; slot <= lastSlot; slot++) {
+      const info = getStreetlightWorldInfo(slot);
+      if (!info) continue;
+
+      ctx.save();
+      ctx.translate(info.poleX, info.baseY);
+      ctx.rotate(info.tilt);
+
+      // Pondasi beton tiang PJU di tepi trotoar
+      ctx.fillStyle = "#334155";
+      ctx.beginPath();
+      ctx.roundRect(-5, -8, 10, 8, [2, 2, 0, 0]);
+      ctx.fill();
+
+      // Batang tiang utama (tapered steel pole)
+      ctx.fillStyle = "#64748b";
+      ctx.beginPath();
+      ctx.moveTo(-2.6, -8);
+      ctx.lineTo(2.6, -8);
+      ctx.lineTo(1.5, -info.poleH + 6);
+      ctx.lineTo(-1.5, -info.poleH + 6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Highlight logam tipis di sisi kiri tiang
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillRect(-1.4, -info.poleH + 8, 1.0, info.poleH - 16);
+
+      // Lengan lengkung PJU menjorok ke arah badan jalan
+      ctx.strokeStyle = "#64748b";
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(0, -info.poleH + 8);
+      ctx.quadraticCurveTo(2, -info.poleH - 5, info.armReach, -info.poleH - 2);
+      ctx.stroke();
+
+      // Rumah / Kap Lampu Neon PJU
+      ctx.fillStyle = "#1e293b";
+      ctx.beginPath();
+      ctx.roundRect(info.armReach - 8, -info.poleH - 5.5, 18, 5, 2.5);
+      ctx.fill();
+
+      // Tabung lampu neon di bagian bawah kap (redup saat siang, menyala terang saat gelap)
+      if (lampsOn) {
+        ctx.fillStyle = info.palette.tubeCore;
+        ctx.beginPath();
+        ctx.roundRect(info.armReach - 6, -info.poleH - 1.2, 14, 2.6, 1.3);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = "#cbd5e1";
+        ctx.beginPath();
+        ctx.roundRect(info.armReach - 6, -info.poleH - 1.2, 14, 2.2, 1.1);
+        ctx.fill();
+      }
 
       ctx.restore();
     }
@@ -2938,8 +2336,6 @@
     for (let slot = firstSlot; slot <= lastSlot; slot++) {
       const px = slot * propSpacing + 90;
       if (isNearAnyBusStop(px, 240)) continue;
-      const modTl = (((px - FIRST_TRAFFIC_LIGHT_X) % TRAFFIC_LIGHT_INTERVAL) + TRAFFIC_LIGHT_INTERVAL) % TRAFFIC_LIGHT_INTERVAL;
-      if (modTl < 160 || modTl > TRAFFIC_LIGHT_INTERVAL - 160) continue;
 
       const { zoneA, zoneB, t } = getZoneBlend(px);
       const rMix = hashSeed(slot * 7 + 9);
@@ -2954,117 +2350,93 @@
       ctx.rotate(roadInfo.angle * 0.35);
 
       if (zone === 0) {
+        // Pohon Pegunungan Flat Minimalis (2-Tone)
         const scale = 0.9 + r1 * 0.35;
         ctx.scale(scale, scale);
-        ctx.fillStyle = "#451a03";
-        ctx.fillRect(-4, -22, 8, 22);
+        ctx.fillStyle = "#78350f";
+        ctx.fillRect(-3, -20, 6, 20);
 
-        ctx.fillStyle = "#14532d";
+        ctx.fillStyle = "#15803d";
         ctx.beginPath();
-        ctx.moveTo(0, -68);
-        ctx.lineTo(22, -24);
-        ctx.lineTo(-22, -24);
+        ctx.moveTo(0, -82);
+        ctx.lineTo(20, -20);
+        ctx.lineTo(-20, -20);
         ctx.closePath();
         ctx.fill();
 
-        ctx.fillStyle = "#16a34a";
+        ctx.fillStyle = "#22c55e";
         ctx.beginPath();
-        ctx.moveTo(0, -86);
-        ctx.lineTo(17, -46);
-        ctx.lineTo(-17, -46);
+        ctx.moveTo(0, -82);
+        ctx.lineTo(0, -20);
+        ctx.lineTo(-20, -20);
         ctx.closePath();
         ctx.fill();
       } else if (zone === 1) {
         if (r1 < 0.62) {
+          // Rumah Desa / Warung Flat Minimalis
           const isWarung = r2 > 0.55;
-          const hw = isWarung ? 86 : 96;
-          const hh = 42;
+          const hw = isWarung ? 84 : 94;
+          const hh = 40;
           ctx.fillStyle = isWarung ? "#fef3c7" : "#f8fafc";
           ctx.fillRect(-hw / 2, -hh, hw, hh);
-          ctx.strokeStyle = "#94a3b8";
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(-hw / 2, -hh, hw, hh);
 
-          ctx.fillStyle = isWarung ? "#0284c7" : "#9a3412";
+          ctx.fillStyle = isWarung ? "#0284c7" : "#c2410c";
           ctx.beginPath();
-          ctx.moveTo(-hw / 2 - 8, -hh);
-          ctx.lineTo(0, -hh - 22);
-          ctx.lineTo(hw / 2 + 8, -hh);
+          ctx.moveTo(-hw / 2 - 6, -hh);
+          ctx.lineTo(0, -hh - 20);
+          ctx.lineTo(hw / 2 + 6, -hh);
           ctx.closePath();
           ctx.fill();
 
           ctx.fillStyle = "#78350f";
-          ctx.fillRect(-8, -26, 16, 26);
-          ctx.fillStyle = lampsOn ? "#fde047" : "#fef08a";
-          ctx.fillRect(-hw / 2 + 12, -30, 14, 13);
-          ctx.fillRect(hw / 2 - 26, -30, 14, 13);
+          ctx.fillRect(-7, -24, 14, 24);
+          ctx.fillStyle = lampsOn ? "#fde047" : "#cbd5e1";
+          ctx.fillRect(-hw / 2 + 12, -28, 12, 11);
+          ctx.fillRect(hw / 2 - 24, -28, 12, 11);
 
           if (isWarung) {
             ctx.fillStyle = "#ef4444";
-            ctx.fillRect(-hw / 2 - 4, -24, hw + 8, 6);
+            ctx.fillRect(-hw / 2 - 4, -24, hw + 8, 5);
           }
         } else {
-          ctx.strokeStyle = "#a16207";
-          ctx.lineWidth = 2;
-          ctx.strokeRect(-44, -12, 88, 12);
+          // Pohon Rindang Desa Flat Kapsul 2-Tone
           ctx.fillStyle = "#78350f";
-          ctx.fillRect(-4, -36, 8, 36);
-          ctx.fillStyle = "#15803d";
+          ctx.fillRect(-3.5, -34, 7, 34);
+          ctx.fillStyle = "#4d7c0f";
           ctx.beginPath();
-          ctx.arc(0, -48, 24, 0, Math.PI * 2);
-          ctx.arc(-16, -40, 17, 0, Math.PI * 2);
-          ctx.arc(16, -40, 17, 0, Math.PI * 2);
+          ctx.roundRect(-24, -64, 48, 34, 17);
+          ctx.fill();
+          ctx.fillStyle = "#65a30d";
+          ctx.beginPath();
+          ctx.roundRect(-24, -64, 24, 34, [17, 0, 0, 17]);
           ctx.fill();
         }
       } else {
+        // Bangunan Kota Minimalis
         if (r1 < 0.72) {
-          const rw = 104;
-          const rh = r2 > 0.5 ? 76 : 58;
-          ctx.fillStyle = r2 > 0.5 ? "#334155" : "#475569";
+          const rw = 102;
+          const rh = r2 > 0.5 ? 74 : 56;
+          ctx.fillStyle = r2 > 0.5 ? "#475569" : "#64748b";
           ctx.fillRect(-rw / 2, -rh, rw, rh);
-          ctx.strokeStyle = "#1e293b";
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(-rw / 2, -rh, rw, rh);
 
-          ctx.fillStyle = r2 > 0.5 ? "#0284c7" : "#eab308";
-          ctx.fillRect(-rw / 2 + 4, -28, rw - 8, 9);
+          ctx.fillStyle = r2 > 0.5 ? "#38bdf8" : "#facc15";
+          ctx.fillRect(-rw / 2, -rh, rw, 5);
 
           ctx.fillStyle = lampsOn ? "#fef08a" : "#bae6fd";
-          ctx.fillRect(-rw / 2 + 10, -17, rw - 20, 17);
+          ctx.fillRect(-rw / 2 + 12, -18, rw - 24, 18);
           if (rh > 65) {
-            ctx.fillStyle = lampsOn ? "#fde047" : "#fef08a";
             for (let wx = -rw / 2 + 14; wx <= rw / 2 - 26; wx += 26) {
-              ctx.fillRect(wx, -rh + 14, 14, 14);
+              ctx.fillRect(wx, -rh + 14, 14, 12);
             }
           }
-        }
-        const lx = 68;
-        ctx.strokeStyle = "#cbd5e1";
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.moveTo(lx, 0);
-        ctx.lineTo(lx, -78);
-        ctx.lineTo(lx - 14, -84);
-        ctx.stroke();
-
-        ctx.fillStyle = lampsOn ? "#fef08a" : "#94a3b8";
-        ctx.beginPath();
-        ctx.arc(lx - 15, -83, 3.8, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (lampsOn) {
-          const pjuGlow = ctx.createRadialGradient(lx - 15, -83, 2, lx - 15, -30, 85);
-          pjuGlow.addColorStop(0, "rgba(254, 240, 138, 0.42)");
-          pjuGlow.addColorStop(1, "rgba(254, 240, 138, 0.0)");
-          ctx.fillStyle = pjuGlow;
-          ctx.beginPath();
-          ctx.arc(lx - 15, -55, 85, 0, Math.PI * 2);
-          ctx.fill();
         }
       }
 
       ctx.restore();
     }
+
+    // Gambar deretan Tiang PJU di sepanjang tepi jalan
+    drawStreetlightPoles(camX, viewW, lampsOn);
   }
 
   function drawBusStopsAndPassengers(camX, viewW, lampsOn) {
@@ -3079,105 +2451,81 @@
       ctx.rotate(bayRoad.angle);
 
       ctx.strokeStyle = "#facc15";
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.2;
       ctx.setLineDash([12, 8]);
       ctx.strokeRect(-72, -8, 144, 20);
       ctx.setLineDash([]);
 
-      ctx.fillStyle = "rgba(250, 204, 21, 0.26)";
+      ctx.fillStyle = "rgba(250, 204, 21, 0.32)";
       ctx.font = "600 9px system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText("AREA HALTE BUS", 0, 2);
       ctx.restore();
 
-      const shelterRoad = getRoadAtX(stop.x, -66);
+      // Shelter halte diposisikan sejajar trotoar (-72) agar tidak menumpuk dengan jalur bus/bay (-53)
+      const shelterRoad = getRoadAtX(stop.x, -72);
       ctx.save();
       ctx.translate(stop.x, shelterRoad.y);
       ctx.rotate(shelterRoad.angle);
 
-      if (lampsOn) {
-        const stopGlow = ctx.createRadialGradient(0, -35, 5, 0, -20, 95);
-        stopGlow.addColorStop(0, "rgba(186, 230, 253, 0.45)");
-        stopGlow.addColorStop(1, "rgba(186, 230, 253, 0.0)");
-        ctx.fillStyle = stopGlow;
-        ctx.beginPath();
-        ctx.arc(0, -25, 95, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
+      // Platform trotoar halte sejajar garis bahu jalan
       ctx.fillStyle = "#cbd5e1";
-      ctx.fillRect(-66, -5, 132, 5);
+      ctx.fillRect(-66, -4, 132, 4);
 
-      ctx.fillStyle = "rgba(15, 23, 42, 0.76)";
-      ctx.fillRect(-52, -46, 104, 41);
+      // Tiang penyangga belakang/samping lebih tipis & kontras
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillRect(-48, -42, 4, 38);
+      ctx.fillRect(44, -42, 4, 38);
 
-      ctx.fillStyle = "#e2e8f0";
-      ctx.fillRect(-54, -48, 5, 43);
-      ctx.fillRect(49, -48, 5, 43);
+      // Dinding kaca belakang semi-transparan
+      ctx.fillStyle = "rgba(30, 41, 59, 0.52)";
+      ctx.fillRect(-45, -40, 90, 36);
 
+      // Bangku tunggu penumpang di dalam halte
       ctx.fillStyle = "#f59e0b";
-      ctx.fillRect(-42, -16, 84, 4);
+      ctx.fillRect(-38, -14, 76, 3.5);
       ctx.fillStyle = "#475569";
-      ctx.fillRect(-38, -12, 4, 7);
-      ctx.fillRect(34, -12, 4, 7);
+      ctx.fillRect(-34, -10.5, 3.5, 6.5);
+      ctx.fillRect(30.5, -10.5, 3.5, 6.5);
 
+      // Atap kanopi halte dengan papan nama di depan atap agar tidak terpotong
       ctx.fillStyle = "#0284c7";
       ctx.beginPath();
-      ctx.roundRect(-62, -55, 124, 9, [6, 6, 2, 2]);
+      ctx.roundRect(-62, -49, 124, 8, [5, 5, 2, 2]);
       ctx.fill();
       ctx.fillStyle = "#facc15";
-      ctx.fillRect(-60, -48, 120, 2.5);
+      ctx.fillRect(-58, -42, 116, 2);
 
       ctx.fillStyle = "#0f172a";
-      ctx.fillRect(-34, -53, 68, 6);
+      ctx.beginPath();
+      ctx.roundRect(-42, -56, 84, 9, 2.5);
+      ctx.fill();
       ctx.fillStyle = "#f8fafc";
-      ctx.font = "600 5.2px system-ui, sans-serif";
+      ctx.font = "700 5.5px system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(stop.name.toUpperCase(), 0, -50);
+      ctx.fillText(stop.name.toUpperCase(), 0, -51.5);
 
+      // Rambu penanda HALTE di sisi kanan platform
       ctx.fillStyle = "#94a3b8";
-      ctx.fillRect(72, -58, 3, 58);
+      ctx.fillRect(70, -52, 3, 48);
       ctx.fillStyle = "#2563eb";
       ctx.beginPath();
-      ctx.roundRect(62, -62, 23, 15, 3);
+      ctx.roundRect(60, -56, 23, 14, 3);
       ctx.fill();
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
       ctx.fillStyle = "#ffffff";
-      ctx.font = "600 6.5px system-ui, sans-serif";
-      ctx.fillText("HALTE", 73.5, -54.5);
+      ctx.font = "700 6.5px system-ui, sans-serif";
+      ctx.fillText("HALTE", 71.5, -49);
 
+      // Penumpang menunggu di trotoar depan halte (menghadap ke arah jalan/bus)
       if (!stop.served) {
-        const shirtColors = ["#38bdf8", "#f43f5e", "#a855f7", "#10b981", "#f59e0b"];
+        const shirtColors = ["#38bdf8", "#fb7185", "#a78bfa", "#34d399", "#fbbf24"];
         const drawCount = Math.min(5, stop.waitCount);
         for (let p = 0; p < drawCount; p++) {
-          const px = -34 + p * 17;
+          const px = -30 + p * 15;
           const waveArm = Math.abs(bus.x - stop.x) < 340 ? Math.sin(simTime * 10 + p) * 3 : 0;
-
-          ctx.fillStyle = "#1e293b";
-          ctx.fillRect(px - 3, -15, 2.5, 10);
-          ctx.fillRect(px + 0.5, -15, 2.5, 10);
-
-          ctx.fillStyle = shirtColors[p % shirtColors.length];
-          ctx.beginPath();
-          ctx.roundRect(px - 4.5, -27, 9, 13, 2.5);
-          ctx.fill();
-
-          ctx.strokeStyle = shirtColors[p % shirtColors.length];
-          ctx.lineWidth = 2.5;
-          ctx.lineCap = "round";
-          ctx.beginPath();
-          ctx.moveTo(px + 4, -24);
-          ctx.lineTo(px + 8, -28 + waveArm);
-          ctx.stroke();
-
-          ctx.fillStyle = "#fde68a";
-          ctx.beginPath();
-          ctx.arc(px, -31, 3.8, 0, Math.PI * 2);
-          ctx.fill();
+          drawFlatPerson(ctx, px, 2, shirtColors[p % shirtColors.length], 0, waveArm);
         }
       }
 
@@ -3200,7 +2548,7 @@
             showToast(
               `🚏 ${stop.name}: Buka pintu dulu (tombol PINTU / [O]) untuk naik-turunkan penumpang!`,
               3.2,
-              "rgba(2, 132, 199, 0.94)"
+              "rgba(15, 23, 42, 0.88)"
             );
           }
           break;
@@ -3233,7 +2581,7 @@
           showToast(
             `${stop.name}: +${boarded} Penumpang Naik! (Total: ${passengers})`,
             3.2,
-            "rgba(2, 132, 199, 0.94)"
+            "rgba(5, 150, 105, 0.94)"
           );
         } else if (dropped > 0) {
           showToast(
@@ -3299,7 +2647,7 @@
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = weatherRainIntensity > 0.4 ? "#141d2e" : "#1e293b";
+      ctx.fillStyle = weatherRainIntensity > 0.4 ? "#334155" : "#475569";
       ctx.beginPath();
       ctx.moveTo(x, y1 - 61);
       ctx.lineTo(x2 + 0.6, y2 - 61);
@@ -3308,7 +2656,7 @@
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = "#334155";
       ctx.beginPath();
       ctx.moveTo(x, y1 + 38);
       ctx.lineTo(x2 + 0.6, y2 + 38);
@@ -3405,16 +2753,6 @@
   // =========================================================================
   // 7. SMART NPC TRAFFIC & OVERTAKING SYSTEM (RESPECTING RED LIGHTS)
   // =========================================================================
-  const bus = {
-    x: START_X,
-    y: 67,
-    angle: 0,
-    pitch: 0,
-    rearAngle: 0,
-    frontAngle: 0,
-    halfLen: 118,
-  };
-
   const npcCars = [];
   let nextNpcId = 1;
 
@@ -3752,7 +3090,7 @@
     activeModal = null;
     gameState = "PLAYING";
     if (settings.bgmEnabled) sfx.setBgmEnabled(true);
-    showToast("Selamat bertugas! Nyalakan mesin (tombol Power) untuk mulai.", 3.4, "rgba(2, 132, 199, 0.94)");
+    showToast("Selamat bertugas! Nyalakan mesin (tombol Power) untuk mulai.", 3.4, "rgba(15, 23, 42, 0.88)");
   }
 
   function loadGameFromSlot(slotKey) {
@@ -3900,9 +3238,6 @@
     } else if (btnId === "menu_settings") {
       activeModal = "SETTINGS";
     } else if (btnId === "modal_close") {
-      if (activeModal === "SETTINGS") {
-        applyOrientationSetting(false);
-      }
       activeModal = null;
     } else if (btnId === "pause_open") {
       gasPressed = false;
@@ -3943,12 +3278,6 @@
       const next = order[(order.indexOf(settings.weatherMode) + 1) % order.length];
       settings.weatherMode = next;
       saveSettings();
-    } else if (btnId === "set_orientation") {
-      const order = ["AUTO", "LANDSCAPE", "PORTRAIT"];
-      const next = order[(order.indexOf(settings.orientationMode) + 1) % order.length];
-      settings.orientationMode = next;
-      saveSettings();
-      applyOrientationSetting(true);
     } else if (btnId === "set_time" || btnId === "hud_time_toggle") {
       const order = ["REALTIME", "MORNING", "AFTERNOON", "EVENING", "NIGHT"];
       const labels = {
@@ -3963,8 +3292,10 @@
       dayPhase = getEffectiveDayPhase();
       saveSettings();
       if (btnId === "hud_time_toggle") {
-        showToast(`Waktu diatur: ${labels[next]}`, 2.0, "rgba(255, 255, 255, 0.85)");
+        showToast(`Waktu diatur: ${labels[next]}`, 2.0, "rgba(15, 23, 42, 0.88)");
       }
+    } else if (btnId === "set_orientation" || btnId === "hud_orient_toggle") {
+      cycleOrientationMode(btnId === "hud_orient_toggle");
     } else if (btnId.startsWith("load_slot_")) {
       const slotKey = btnId.replace("load_slot_", "");
       loadGameFromSlot(slotKey);
@@ -4011,6 +3342,12 @@
           return;
         }
       }
+      return;
+    }
+
+    // Tombol Orientasi Layar di HUD atas saat PLAYING
+    if (pointInRect(pt.x, pt.y, hitboxes.orientBtn)) {
+      handleMenuAction("hud_orient_toggle");
       return;
     }
 
@@ -4061,6 +3398,7 @@
       return;
     } else {
       const overHudBtn =
+        pointInRect(pt.x, pt.y, hitboxes.orientBtn) ||
         pointInRect(pt.x, pt.y, hitboxes.timeBtn) ||
         pointInRect(pt.x, pt.y, hitboxes.menuBtn) ||
         pointInRect(pt.x, pt.y, hitboxes.ss) ||
@@ -4299,7 +3637,7 @@
   // 11. RESPONSIVE HUD LAYOUT (PORTRAIT & LANDSCAPE)
   // =========================================================================
   function computeHudLayout(w, h) {
-    const isPortrait = h > w;
+    const isPortrait = getEffectivePortrait(w, h);
     const pad = isPortrait ? Math.max(12, Math.round(w * 0.035)) : Math.max(18, Math.round(w * 0.025));
     const bottomPad = isPortrait ? Math.max(16, Math.round(h * 0.022)) : Math.max(14, Math.round(h * 0.032));
 
@@ -4369,36 +3707,55 @@
 
     const spm = { x: spmX, y: spmY, w: spmW, h: spmH };
 
-    // 4. Tombol Pengaturan Day-Night Cycle & Tombol Menu/Pause di ujung kanan HUD atas
-    const menuBtn = { x: w - 12 - 40, y: 12, w: 40, h: 46 };
-    const timeBtn = { x: menuBtn.x - 42, y: 12, w: 42, h: 46 };
+    // 4. HUD atas: saat landscape dibatasi lebarnya agar ringkas seperti mode potret (tidak memanjang)
+    const topBarW = isPortrait ? w - 24 : Math.min(430, Math.max(336, w - 24));
+    const topBarX = isPortrait ? 12 : (w - topBarW) / 2;
+    const topBarY = 12;
+    const topBarH = 46;
 
-    return { isPortrait, rem, horn: hornBtn, gas, shifter, door: doorBtn, spm, ss: ssBtn, timeBtn, menuBtn };
+    const menuBtn = { x: topBarX + topBarW - 38, y: topBarY, w: 38, h: topBarH };
+    const timeBtn = { x: menuBtn.x - 40, y: topBarY, w: 40, h: topBarH };
+    const orientBtn = { x: timeBtn.x - 40, y: topBarY, w: 40, h: topBarH };
+
+    return {
+      isPortrait,
+      topBar: { x: topBarX, y: topBarY, w: topBarW, h: topBarH },
+      rem,
+      horn: hornBtn,
+      gas,
+      shifter,
+      door: doorBtn,
+      spm,
+      ss: ssBtn,
+      orientBtn,
+      timeBtn,
+      menuBtn,
+    };
   }
 
   // =========================================================================
-  // 12. VECTOR HUD DRAWING HELPERS (MODE TERANG TRANSPARAN / FROSTED LIGHT)
+  // 12. VECTOR HUD DRAWING HELPERS (MODE GELAP TRANSPARAN / FROSTED DARK)
   // =========================================================================
   function drawVectorPedal(rect, label, pressed, accentColor) {
     ctx.save();
     const pressOffset = pressed ? 3 : 0;
     ctx.translate(rect.x, rect.y + pressOffset);
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.14)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.36)";
     ctx.beginPath();
     ctx.roundRect(1, 3 - pressOffset * 0.5, rect.w, rect.h, 12);
     ctx.fill();
 
-    ctx.fillStyle = pressed ? "rgba(255, 255, 255, 0.88)" : "rgba(255, 255, 255, 0.58)";
+    ctx.fillStyle = pressed ? "rgba(30, 41, 59, 0.90)" : "rgba(15, 23, 42, 0.64)";
     ctx.beginPath();
     ctx.roundRect(0, 0, rect.w, rect.h, 12);
     ctx.fill();
 
     ctx.lineWidth = 1.6;
-    ctx.strokeStyle = pressed ? accentColor : "rgba(255, 255, 255, 0.78)";
+    ctx.strokeStyle = pressed ? accentColor : "rgba(148, 163, 184, 0.35)";
     ctx.stroke();
 
-    ctx.fillStyle = pressed ? accentColor : "rgba(51, 65, 85, 0.42)";
+    ctx.fillStyle = pressed ? accentColor : "rgba(226, 232, 240, 0.34)";
     const barW = rect.w * 0.54;
     const barX = (rect.w - barW) / 2;
     for (let y = 14; y < rect.h - 24; y += 11) {
@@ -4407,7 +3764,7 @@
       ctx.fill();
     }
 
-    ctx.fillStyle = pressed ? accentColor : "#0f172a";
+    ctx.fillStyle = pressed ? accentColor : "#f8fafc";
     ctx.font = "600 9.5px system-ui, -apple-system, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "bottom";
@@ -4420,7 +3777,7 @@
     ctx.save();
     ctx.translate(rect.x, rect.y + (active ? 1.5 : 0));
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.14)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.36)";
     ctx.beginPath();
     ctx.roundRect(1, 3, rect.w, rect.h, 11);
     ctx.fill();
@@ -4442,23 +3799,20 @@
     ctx.save();
     ctx.translate(rect.x, rect.y);
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.14)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.36)";
     ctx.beginPath();
     ctx.roundRect(1, 3, rect.w, rect.h, 12);
     ctx.fill();
 
-    const boxGrad = ctx.createLinearGradient(0, 0, rect.w, rect.h);
-    boxGrad.addColorStop(0, "rgba(255, 255, 255, 0.66)");
-    boxGrad.addColorStop(1, "rgba(241, 245, 249, 0.56)");
-    ctx.fillStyle = boxGrad;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.66)";
     ctx.beginPath();
     ctx.roundRect(0, 0, rect.w, rect.h, 12);
     ctx.fill();
 
     const activeAccent =
-      shifterTargetSlot === 0 ? "#059669" : shifterTargetSlot === 1 ? "#d97706" : "#dc2626";
+      shifterTargetSlot === 0 ? "#34d399" : shifterTargetSlot === 1 ? "#fbbf24" : "#f87171";
     ctx.lineWidth = 1.6;
-    ctx.strokeStyle = shifterDragging ? activeAccent : "rgba(255, 255, 255, 0.80)";
+    ctx.strokeStyle = shifterDragging ? activeAccent : "rgba(148, 163, 184, 0.36)";
     ctx.stroke();
 
     const topY = 16;
@@ -4466,28 +3820,28 @@
     const midY = (topY + botY) * 0.5;
     const trackX = rect.w * 0.34;
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.18)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.58)";
     ctx.beginPath();
     ctx.roundRect(trackX - 3.5, topY - 4, 7, botY - topY + 8, 3.5);
     ctx.fill();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
     ctx.lineWidth = 1;
     ctx.stroke();
 
     const gears = [
-      { label: "D", color: "#059669", y: topY },
-      { label: "N", color: "#d97706", y: midY },
-      { label: "R", color: "#dc2626", y: botY },
+      { label: "D", color: "#34d399", y: topY },
+      { label: "N", color: "#fbbf24", y: midY },
+      { label: "R", color: "#f87171", y: botY },
     ];
 
     gears.forEach((gItem, idx) => {
       const isSelected = shifterTargetSlot === idx;
-      ctx.fillStyle = isSelected ? gItem.color : "rgba(100, 116, 139, 0.45)";
+      ctx.fillStyle = isSelected ? gItem.color : "rgba(148, 163, 184, 0.35)";
       ctx.beginPath();
       ctx.roundRect(trackX - 6, gItem.y - 1.8, 12, 3.6, 1.8);
       ctx.fill();
 
-      ctx.fillStyle = isSelected ? gItem.color : "#475569";
+      ctx.fillStyle = isSelected ? gItem.color : "#94a3b8";
       ctx.font = isSelected
         ? "600 11px system-ui, -apple-system, sans-serif"
         : "500 10px system-ui, -apple-system, sans-serif";
@@ -4500,23 +3854,12 @@
     const knobY = topY + normPos * (botY - topY);
     const knobR = Math.min(9.5, rect.w * 0.21);
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.22)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.55)";
     ctx.beginPath();
     ctx.arc(trackX + 1, knobY + 2, knobR, 0, Math.PI * 2);
     ctx.fill();
 
-    const knobGrad = ctx.createRadialGradient(
-      trackX - knobR * 0.35,
-      knobY - knobR * 0.35,
-      1.2,
-      trackX,
-      knobY,
-      knobR
-    );
-    knobGrad.addColorStop(0, "#ffffff");
-    knobGrad.addColorStop(0.55, "#f1f5f9");
-    knobGrad.addColorStop(1, "#cbd5e1");
-    ctx.fillStyle = knobGrad;
+    ctx.fillStyle = "#1e293b";
     ctx.beginPath();
     ctx.arc(trackX, knobY, knobR, 0, Math.PI * 2);
     ctx.fill();
@@ -4537,20 +3880,20 @@
     ctx.save();
     ctx.translate(rect.x, rect.y);
 
-    ctx.fillStyle = "rgba(255, 255, 255, 0.62)";
+    ctx.fillStyle = "rgba(15, 23, 42, 0.66)";
     ctx.beginPath();
     ctx.roundRect(0, 0, rect.w, rect.h, 11);
     ctx.fill();
 
     ctx.lineWidth = 1.5;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.80)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.36)";
     ctx.stroke();
 
     const cx = rect.w * 0.5;
     const cy = rect.h - 6;
     const rad = Math.min(rect.w * 0.43, rect.h - 10);
 
-    ctx.strokeStyle = "rgba(51, 65, 85, 0.38)";
+    ctx.strokeStyle = "rgba(203, 213, 225, 0.32)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.arc(cx, cy, rad, Math.PI, 0, false);
@@ -4566,7 +3909,7 @@
       const isMajor = i % 5 === 0;
       const isRedZone = i >= 20;
 
-      ctx.strokeStyle = isRedZone ? "#dc2626" : isMajor ? "#0f172a" : "rgba(51, 65, 85, 0.45)";
+      ctx.strokeStyle = isRedZone ? "#f87171" : isMajor ? "#f8fafc" : "rgba(203, 213, 225, 0.38)";
       ctx.lineWidth = isMajor ? 1.4 : 0.8;
 
       const innerTick = rad - (isMajor ? 4.5 : 2.5);
@@ -4580,26 +3923,26 @@
         const labelR = rad - 10;
         const lx = cx + Math.cos(ang) * labelR;
         const ly = cy + Math.sin(ang) * labelR;
-        ctx.fillStyle = isRedZone ? "#dc2626" : "#1e293b";
+        ctx.fillStyle = isRedZone ? "#f87171" : "#e2e8f0";
         ctx.fillText(`${val}`, lx, ly);
       }
     }
 
     const kmh = Math.min(250, Math.round(Math.abs(speed)));
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#f8fafc";
     ctx.font = `600 ${Math.max(9, Math.round(rect.h * 0.24))}px system-ui, -apple-system, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(`${kmh}`, cx, cy - rad * 0.36);
 
-    ctx.fillStyle = "#475569";
+    ctx.fillStyle = "#94a3b8";
     ctx.font = "500 6px system-ui, -apple-system, sans-serif";
     ctx.fillText("KM/H", cx, cy - rad * 0.13);
 
     const ratio = Math.max(0, Math.min(1, jarum / SPEEDO_DISPLAY_MAX));
     const needleAng = Math.PI + ratio * Math.PI;
 
-    ctx.strokeStyle = "#dc2626";
+    ctx.strokeStyle = "#f87171";
     ctx.lineWidth = 2;
     ctx.lineCap = "round";
     ctx.beginPath();
@@ -4607,7 +3950,7 @@
     ctx.lineTo(cx + Math.cos(needleAng) * (rad - 3), cy + Math.sin(needleAng) * (rad - 3));
     ctx.stroke();
 
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#f8fafc";
     ctx.beginPath();
     ctx.arc(cx, cy, 3, 0, Math.PI * 2);
     ctx.fill();
@@ -4615,10 +3958,19 @@
     ctx.restore();
   }
 
-  // HUD keterangan atas responsif — Mode Terang Transparan + Tombol Day-Night Cycle
-  function drawTopInfoHud(w, lighting) {
-    const isNarrow = w < 540;
-    const isUltraNarrow = w < 390;
+  // HUD keterangan atas responsif — Saat landscape dibuat ringkas seperti potret (tidak memanjang)
+  function drawTopInfoHud(w, lighting, hudLayout = null) {
+    const isPortrait = hudLayout ? hudLayout.isPortrait : getEffectivePortrait(w, viewH);
+    const bar = hudLayout && hudLayout.topBar
+      ? hudLayout.topBar
+      : (() => {
+          const topBarW = isPortrait ? w - 24 : Math.min(430, Math.max(336, w - 24));
+          const topBarX = isPortrait ? 12 : (w - topBarW) / 2;
+          return { x: topBarX, y: 12, w: topBarW, h: 46 };
+        })();
+
+    const isNarrow = bar.w < 540;
+    const isUltraNarrow = bar.w < 400;
     const zoneLabel = getCurrentRegionLabel(bus.x);
     const nextStop = getNextUnservedStop();
     const distKm = Math.max(0, (nextStop.x - bus.x) / PX_PER_KM);
@@ -4640,24 +3992,24 @@
                 : "🌤️";
 
     ctx.save();
-    const pillX = 12;
-    const pillY = 12;
-    const pillW = w - 24;
-    const pillH = 46;
+    const pillX = bar.x;
+    const pillY = bar.y;
+    const pillW = bar.w;
+    const pillH = bar.h;
 
-    // Latar pill terang transparan (Frosted White Glass)
-    ctx.fillStyle = "rgba(255, 255, 255, 0.64)";
+    // Latar pill gelap transparan (Frosted Dark Glass)
+    ctx.fillStyle = "rgba(15, 23, 42, 0.68)";
     ctx.beginPath();
     ctx.roundRect(pillX, pillY, pillW, pillH, 14);
     ctx.fill();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.82)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.34)";
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    // Area teks lega (dikurangi ruang tombol Day-Night & tombol Menu di ujung kanan = 86px)
-    const contentLeft = pillX + (isUltraNarrow ? 10 : 14);
-    const contentRight = pillX + pillW - 88;
-    const contentW = Math.max(140, contentRight - contentLeft);
+    // Area teks lega (dikurangi ruang tombol Orientasi, Day-Night & Menu di ujung kanan = 126px)
+    const contentLeft = pillX + (isUltraNarrow ? 8 : 14);
+    const contentRight = pillX + pillW - 126;
+    const contentW = Math.max(120, contentRight - contentLeft);
 
     const fontSize = isUltraNarrow ? 9.5 : isNarrow ? 10.5 : 11.5;
     ctx.textBaseline = "middle";
@@ -4670,11 +4022,11 @@
     // Baris 1: Saldo Uang (kiri), Penumpang (tengah), Tilang (kanan)
     const row1Y = pillY + 15;
     ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
-    ctx.fillStyle = money < 0 ? "#dc2626" : "#047857";
+    ctx.fillStyle = money < 0 ? "#f87171" : "#34d399";
     ctx.textAlign = "left";
     ctx.fillText(`💰 ${formatRupiah(money)}`, contentLeft, row1Y, colLeftMaxW);
 
-    ctx.fillStyle = "#0369a1";
+    ctx.fillStyle = "#f8fafc";
     ctx.textAlign = "center";
     ctx.fillText(
       isNarrow ? `👥 ${passengers}/${MAX_PASSENGERS}` : `👥 Penumpang: ${passengers}/${MAX_PASSENGERS}`,
@@ -4683,22 +4035,22 @@
       colCenterMaxW
     );
 
-    ctx.fillStyle = ticketsCount > 0 ? "#dc2626" : "#334155";
+    ctx.fillStyle = ticketsCount > 0 ? "#f87171" : "#cbd5e1";
     ctx.textAlign = "right";
     ctx.fillText(`🎫 Tilang: ${ticketsCount}`, contentRight, row1Y, colRightMaxW);
 
     // Baris 2: Zona Bioma (kiri), Jarak Halte (tengah), Jam & Cuaca (kanan)
     const row2Y = pillY + 33;
     ctx.font = `500 ${fontSize - 0.5}px system-ui, -apple-system, sans-serif`;
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#e2e8f0";
     ctx.textAlign = "left";
     ctx.fillText(`📍 ${zoneLabel}`, contentLeft, row2Y, colLeftMaxW);
 
-    ctx.fillStyle = "#b45309";
+    ctx.fillStyle = "#fbbf24";
     ctx.textAlign = "center";
     ctx.fillText(`🚏 Halte: ${distStr}`, centerX, row2Y, colCenterMaxW);
 
-    ctx.fillStyle = "#1e293b";
+    ctx.fillStyle = "#cbd5e1";
     ctx.textAlign = "right";
     ctx.fillText(
       isNarrow ? `${lighting.clockStr} • ${weatherIcon}` : `${lighting.clockStr} ${lighting.timeTag} • ${weatherIcon}`,
@@ -4707,9 +4059,34 @@
       colRightMaxW
     );
 
+    // Garis pemisah 0 (sebelum Tombol Orientasi Layar)
+    const orientDivX = pillX + pillW - 120;
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(orientDivX, pillY + 8);
+    ctx.lineTo(orientDivX, pillY + pillH - 8);
+    ctx.stroke();
+
+    // Tombol Cepat Orientasi Layar (AUTO / LAND / PORT)
+    const orientCx = orientDivX + 20;
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "600 12px system-ui, -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("🔄", orientCx, pillY + 18);
+
+    ctx.font = "600 7px system-ui, -apple-system, sans-serif";
+    const shortOrient =
+      settings.orientationMode === "LANDSCAPE"
+        ? "LAND"
+        : settings.orientationMode === "PORTRAIT"
+          ? "PORT"
+          : "AUTO";
+    ctx.fillText(shortOrient, orientCx, pillY + 35);
+
     // Garis pemisah 1 (sebelum Tombol Day-Night Cycle)
-    const timeDivX = pillX + pillW - 82;
-    ctx.strokeStyle = "rgba(15, 23, 42, 0.14)";
+    const timeDivX = pillX + pillW - 80;
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(timeDivX, pillY + 8);
@@ -4717,12 +4094,12 @@
     ctx.stroke();
 
     // Tombol Cepat Pengaturan Day-Night Cycle di HUD atas
-    const timeCx = timeDivX + 21;
+    const timeCx = timeDivX + 20;
     ctx.font = "600 13px system-ui, -apple-system, sans-serif";
     ctx.textAlign = "center";
     ctx.fillText(timeIcon, timeCx, pillY + 18);
 
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#f8fafc";
     ctx.font = "600 7.5px system-ui, -apple-system, sans-serif";
     const shortTimeMode =
       settings.timeMode === "REALTIME"
@@ -4738,17 +4115,17 @@
 
     // Garis pemisah 2 (sebelum Tombol Menu/Jeda)
     const divX = pillX + pillW - 40;
-    ctx.strokeStyle = "rgba(15, 23, 42, 0.14)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(divX, pillY + 8);
     ctx.lineTo(divX, pillY + pillH - 8);
     ctx.stroke();
 
-    // Ikon Menu / Pause (☰) gelap tajam di atas HUD terang
+    // Ikon Menu / Pause (☰) terang tajam di atas HUD gelap
     const iconCx = divX + 20;
     const iconCy = pillY + pillH / 2;
-    ctx.strokeStyle = "#0f172a";
+    ctx.strokeStyle = "#f8fafc";
     ctx.lineWidth = 1.8;
     ctx.lineCap = "round";
     for (let dy = -5; dy <= 5; dy += 5) {
@@ -4772,15 +4149,15 @@
       bannerMsg = toastText;
     } else if (doorOpen && Math.abs(speed) > 10) {
       bannerMsg = "⚠️ PINTU TERBUKA! Tutup pintu (tombol PINTU / [O]) demi keselamatan!";
-      bannerBg = "rgba(217, 119, 6, 0.94)";
+      bannerBg = "rgba(217, 119, 6, 0.92)";
     } else if (approachingRedLight) {
       bannerMsg = "🚦 LAMPU MERAH! Berhenti sebelum Zebra Cross atau kena Tilang!";
-      bannerBg = "rgba(220, 38, 38, 0.92)";
+      bannerBg = "rgba(220, 38, 38, 0.90)";
     } else if (nearUnservedStop) {
       bannerMsg = doorOpen
         ? `🚏 ${nextStop.name}: Pintu terbuka! Pelankan bus hingga berhenti.`
         : `🚏 ${nextStop.name}! Berhenti & buka PINTU (${nextStop.waitCount} menunggu)`;
-      bannerBg = "rgba(2, 132, 199, 0.92)";
+      bannerBg = "rgba(5, 150, 105, 0.90)";
     }
 
     if (bannerMsg) {
@@ -4802,7 +4179,7 @@
   }
 
   // =========================================================================
-  // 13. MAIN MENU, PAUSE MENU, PENGATURAN & LOAD/SAVE (MODE TERANG TRANSPARAN)
+  // 13. MAIN MENU, PAUSE MENU, PENGATURAN & LOAD/SAVE (MODE GELAP TRANSPARAN)
   // =========================================================================
   function registerMenuButton(id, x, y, w, h) {
     menuButtons.push({ id, x, y, w, h });
@@ -4817,25 +4194,24 @@
     ctx.translate(x, y + (isHovered ? -1 : 0));
 
     // Soft Shadow
-    ctx.fillStyle = "rgba(15, 23, 42, 0.14)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.38)";
     ctx.beginPath();
     ctx.roundRect(1, 3, w, h, isShort ? 11 : 14);
     ctx.fill();
 
-    // Light Transparent Glass Fill
-    const grad = ctx.createLinearGradient(0, 0, w, h);
-    if (variant === "primary") {
-      grad.addColorStop(0, isHovered ? "rgba(224, 242, 254, 0.92)" : "rgba(224, 242, 254, 0.78)");
-      grad.addColorStop(1, isHovered ? "rgba(209, 250, 229, 0.92)" : "rgba(209, 250, 229, 0.78)");
-    } else if (variant === "danger") {
-      grad.addColorStop(0, isHovered ? "rgba(254, 226, 226, 0.92)" : "rgba(254, 226, 226, 0.78)");
-      grad.addColorStop(1, isHovered ? "rgba(254, 202, 202, 0.92)" : "rgba(254, 202, 202, 0.78)");
-    } else {
-      grad.addColorStop(0, isHovered ? "rgba(255, 255, 255, 0.90)" : "rgba(255, 255, 255, 0.72)");
-      grad.addColorStop(1, isHovered ? "rgba(241, 245, 249, 0.90)" : "rgba(241, 245, 249, 0.72)");
-    }
-
-    ctx.fillStyle = grad;
+    // Dark Transparent Glass Fill
+    ctx.fillStyle =
+      variant === "primary"
+        ? isHovered
+          ? "rgba(6, 78, 59, 0.88)"
+          : "rgba(6, 78, 59, 0.72)"
+        : variant === "danger"
+          ? isHovered
+            ? "rgba(127, 29, 29, 0.88)"
+            : "rgba(127, 29, 29, 0.72)"
+          : isHovered
+            ? "rgba(30, 41, 59, 0.88)"
+            : "rgba(15, 23, 42, 0.68)";
     ctx.beginPath();
     ctx.roundRect(0, 0, w, h, isShort ? 11 : 14);
     ctx.fill();
@@ -4843,23 +4219,23 @@
     ctx.lineWidth = isHovered ? 2.0 : 1.4;
     ctx.strokeStyle =
       variant === "primary"
-        ? "#0284c7"
+        ? "#34d399"
         : variant === "danger"
-          ? "#dc2626"
+          ? "#f87171"
           : isHovered
-            ? "#0284c7"
-            : "rgba(255, 255, 255, 0.85)";
+            ? "#34d399"
+            : "rgba(148, 163, 184, 0.36)";
     ctx.stroke();
 
     ctx.fillStyle =
-      variant === "primary" ? "#0369a1" : variant === "danger" ? "#b91c1c" : "#0f172a";
+      variant === "primary" ? "#6ee7b7" : variant === "danger" ? "#fca5a5" : "#f8fafc";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 
     if (subLabel) {
       ctx.font = `600 ${isShort ? 13.5 : 15}px system-ui, -apple-system, sans-serif`;
       ctx.fillText(label, w / 2, h * 0.37, w - 20);
-      ctx.fillStyle = "#475569";
+      ctx.fillStyle = "#cbd5e1";
       ctx.font = `500 ${isShort ? 10 : 11}px system-ui, -apple-system, sans-serif`;
       ctx.fillText(subLabel, w / 2, h * 0.71, w - 20);
     } else {
@@ -4872,26 +4248,26 @@
 
   function drawModalPanel(w, h, title, subtitle) {
     const panelW = Math.min(440, w - 24);
-    const panelH = Math.min(475, h - 18);
+    const panelH = Math.min(435, h - 20);
     const px = (w - panelW) / 2;
     const py = (h - panelH) / 2;
     const isCompact = panelH < 400;
 
     ctx.save();
-    ctx.fillStyle = "rgba(248, 250, 252, 0.35)";
+    ctx.fillStyle = "rgba(2, 6, 23, 0.42)";
     ctx.fillRect(0, 0, w, h);
 
-    ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
+    ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
     ctx.beginPath();
     ctx.roundRect(px, py, panelW, panelH, isCompact ? 16 : 20);
     ctx.fill();
 
     ctx.lineWidth = 1.6;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.38)";
     ctx.stroke();
 
     const titleY = py + (isCompact ? 20 : 28);
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#f8fafc";
     ctx.font = `600 ${isCompact ? 16 : 19}px system-ui, -apple-system, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -4899,7 +4275,7 @@
 
     if (subtitle) {
       const subY = py + (isCompact ? 37 : 48);
-      ctx.fillStyle = "#475569";
+      ctx.fillStyle = "#cbd5e1";
       ctx.font = `500 ${isCompact ? 10.5 : 11.5}px system-ui, -apple-system, sans-serif`;
       ctx.fillText(subtitle, w / 2, subY, panelW - 24);
     }
@@ -4972,6 +4348,18 @@
         active: true,
       },
       {
+        id: "set_orientation",
+        title: "Orientasi Layar",
+        desc: "Otomatis, Landscape (Mendatar), atau Portrait (Tegak)",
+        value:
+          settings.orientationMode === "LANDSCAPE"
+            ? "LANDSCAPE"
+            : settings.orientationMode === "PORTRAIT"
+              ? "PORTRAIT"
+              : "OTOMATIS",
+        active: true,
+      },
+      {
         id: "set_traffic",
         title: "Kepadatan Lalu Lintas",
         desc: "Jumlah kendaraan NPC (Mobil, Truk, Motor, Bus)",
@@ -4990,18 +4378,6 @@
               : "HUJAN",
         active: true,
       },
-      {
-        id: "set_orientation",
-        title: "Orientasi Layar",
-        desc: "Kunci tampilan Otomatis, Landscape, atau Portrait",
-        value:
-          settings.orientationMode === "AUTO"
-            ? "OTOMATIS"
-            : settings.orientationMode === "LANDSCAPE"
-              ? "LANDSCAPE"
-              : "PORTRAIT",
-        active: settings.orientationMode !== "AUTO",
-      },
     ];
 
     const rowX = px + (isCompact ? 14 : 18);
@@ -5016,11 +4392,11 @@
       const isHovered = hoveredButtonId === r.id;
 
       ctx.save();
-      ctx.fillStyle = isHovered ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.65)";
+      ctx.fillStyle = isHovered ? "rgba(30, 41, 59, 0.88)" : "rgba(15, 23, 42, 0.62)";
       ctx.beginPath();
       ctx.roundRect(rowX, curY, rowW, rowH, 11);
       ctx.fill();
-      ctx.strokeStyle = isHovered ? "#0284c7" : "rgba(255, 255, 255, 0.85)";
+      ctx.strokeStyle = isHovered ? "#34d399" : "rgba(148, 163, 184, 0.30)";
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
@@ -5032,23 +4408,23 @@
 
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = "#f8fafc";
       ctx.font = `600 ${isCompact ? 11.5 : 12.5}px system-ui, -apple-system, sans-serif`;
       ctx.fillText(r.title, rowX + 12, curY + rowH * 0.35, textMaxW);
 
-      ctx.fillStyle = "#475569";
+      ctx.fillStyle = "#cbd5e1";
       ctx.font = `500 ${isCompact ? 9 : 10}px system-ui, -apple-system, sans-serif`;
       ctx.fillText(r.desc, rowX + 12, curY + rowH * 0.72, textMaxW);
 
-      ctx.fillStyle = r.active ? "rgba(224, 242, 254, 0.90)" : "rgba(226, 232, 240, 0.75)";
+      ctx.fillStyle = r.active ? "rgba(6, 78, 59, 0.85)" : "rgba(51, 65, 85, 0.75)";
       ctx.beginPath();
       ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 8);
       ctx.fill();
-      ctx.strokeStyle = r.active ? "#0284c7" : "#94a3b8";
+      ctx.strokeStyle = r.active ? "#34d399" : "#64748b";
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      ctx.fillStyle = r.active ? "#0369a1" : "#475569";
+      ctx.fillStyle = r.active ? "#6ee7b7" : "#cbd5e1";
       ctx.font = `600 ${isCompact ? 9.5 : 10.5}px system-ui, -apple-system, sans-serif`;
       ctx.textAlign = "center";
       ctx.fillText(r.value, badgeX + badgeW / 2, badgeY + badgeH / 2);
@@ -5114,11 +4490,11 @@
       const isHovered = hoveredButtonId === btnId;
 
       ctx.save();
-      ctx.fillStyle = isHovered ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.65)";
+      ctx.fillStyle = isHovered ? "rgba(30, 41, 59, 0.88)" : "rgba(15, 23, 42, 0.62)";
       ctx.beginPath();
       ctx.roundRect(rowX, curY, rowW, rowH, 11);
       ctx.fill();
-      ctx.strokeStyle = isHovered ? "#0284c7" : data ? "#059669" : "rgba(255, 255, 255, 0.85)";
+      ctx.strokeStyle = isHovered ? "#34d399" : data ? "#34d399" : "rgba(148, 163, 184, 0.30)";
       ctx.lineWidth = 1.4;
       ctx.stroke();
 
@@ -5128,12 +4504,12 @@
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
 
-      ctx.fillStyle = data ? "#0369a1" : "#64748b";
+      ctx.fillStyle = data ? "#6ee7b7" : "#94a3b8";
       ctx.font = `600 ${isCompact ? 11 : 12}px system-ui, -apple-system, sans-serif`;
       ctx.fillText(s.label, rowX + 12, topLineY);
 
       if (data) {
-        ctx.fillStyle = "#0f172a";
+        ctx.fillStyle = "#f8fafc";
         ctx.font = `600 ${isCompact ? 11 : 12}px system-ui, -apple-system, sans-serif`;
         ctx.fillText(
           `${formatRupiah(data.money)} • 👥 ${data.passengers} • ${data.distanceKm || "0.0"} km`,
@@ -5143,11 +4519,11 @@
         );
 
         ctx.textAlign = "right";
-        ctx.fillStyle = "#475569";
+        ctx.fillStyle = "#cbd5e1";
         ctx.font = `500 ${isCompact ? 9.5 : 10.5}px system-ui, -apple-system, sans-serif`;
         ctx.fillText(data.savedAt || "", rowX + rowW - 12, topLineY);
       } else {
-        ctx.fillStyle = "#64748b";
+        ctx.fillStyle = "#94a3b8";
         ctx.font = `500 ${isCompact ? 10.5 : 11.5}px system-ui, -apple-system, sans-serif`;
         ctx.fillText("Kosong — Belum ada data tersimpan", rowX + 12, botLineY, rowW - 24);
       }
@@ -5181,12 +4557,8 @@
     }
 
     ctx.save();
-    // Backdrop terang transparan lembut di atas pemandangan game live
-    const bgOverlay = ctx.createLinearGradient(0, 0, 0, h);
-    bgOverlay.addColorStop(0, "rgba(255, 255, 255, 0.34)");
-    bgOverlay.addColorStop(0.5, "rgba(248, 250, 252, 0.24)");
-    bgOverlay.addColorStop(1, "rgba(241, 245, 249, 0.42)");
-    ctx.fillStyle = bgOverlay;
+    // Backdrop gelap transparan lembut di atas pemandangan game live agar teks selalu kontras & terbaca
+    ctx.fillStyle = "rgba(2, 6, 23, 0.42)";
     ctx.fillRect(0, 0, w, h);
 
     const isPortrait = h > w;
@@ -5194,28 +4566,26 @@
     const centerX = w / 2;
     const titleY = isPortrait ? h * 0.22 : isShortLandscape ? Math.max(66, h * 0.19) : h * 0.23;
 
-    // Pill Jam & Mode Waktu di bagian atas Main Menu (Mode Terang Transparan)
+    // Pill Jam & Mode Waktu di bagian atas Main Menu (Mode Gelap Transparan)
     const clockBadge = `🕒 ${lighting.clockStr} (${lighting.timeTag})`;
     ctx.font = "600 11.5px system-ui, -apple-system, sans-serif";
     const cbW = ctx.measureText(clockBadge).width + 24;
     const badgeY = titleY - (isShortLandscape ? 46 : 58);
-    ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+    ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
     ctx.beginPath();
     ctx.roundRect(centerX - cbW / 2, badgeY, cbW, 24, 12);
     ctx.fill();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.90)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.36)";
     ctx.lineWidth = 1.2;
     ctx.stroke();
-    ctx.fillStyle = "#0369a1";
+    ctx.fillStyle = "#f8fafc";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(clockBadge, centerX, badgeY + 12);
 
     // Judul Utama Game: BMS TRANS 2D + Tulisan Kecil SIMULATOR di bawahnya
     ctx.save();
-    ctx.shadowColor = "rgba(255, 255, 255, 0.85)";
-    ctx.shadowBlur = 14;
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#ffffff";
     ctx.font = `600 ${isPortrait ? 31 : isShortLandscape ? 28 : 40}px system-ui, -apple-system, sans-serif`;
     ctx.fillText("BMS TRANS 2D", centerX, titleY, w - 32);
     ctx.restore();
@@ -5225,10 +4595,10 @@
     ctx.font = `600 ${isPortrait ? 11 : isShortLandscape ? 10 : 12.5}px system-ui, -apple-system, sans-serif`;
     const simLabel = "S I M U L A T O R";
     const simW = ctx.measureText(simLabel).width;
-    ctx.fillStyle = "#b91c1c";
+    ctx.fillStyle = "#fca5a5";
     ctx.fillText(simLabel, centerX, simY, w - 32);
 
-    ctx.strokeStyle = "rgba(185, 28, 28, 0.45)";
+    ctx.strokeStyle = "rgba(252, 165, 165, 0.55)";
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(centerX - simW / 2 - 26, simY);
@@ -5237,7 +4607,7 @@
     ctx.lineTo(centerX + simW / 2 + 26, simY);
     ctx.stroke();
 
-    ctx.fillStyle = "#1e293b";
+    ctx.fillStyle = "#e2e8f0";
     ctx.font = `500 ${isPortrait ? 11.5 : isShortLandscape ? 11 : 13}px system-ui, -apple-system, sans-serif`;
     ctx.fillText(
       "Simulasi Bus Antar Kota • Day & Night Cycle",
@@ -5246,11 +4616,35 @@
       w - 32
     );
 
+    // Tombol cepat Orientasi Layar di Main Menu
+    const orientBadgeW = 176;
+    const orientBadgeH = 26;
+    const orientBadgeY = simY + (isShortLandscape ? 32 : 40);
+    const orientBadgeX = centerX - orientBadgeW / 2;
+    registerMenuButton("hud_orient_toggle", orientBadgeX, orientBadgeY, orientBadgeW, orientBadgeH);
+    const orientHovered = hoveredButtonId === "hud_orient_toggle";
+    ctx.fillStyle = orientHovered ? "rgba(30, 41, 59, 0.90)" : "rgba(15, 23, 42, 0.72)";
+    ctx.beginPath();
+    ctx.roundRect(orientBadgeX, orientBadgeY, orientBadgeW, orientBadgeH, 13);
+    ctx.fill();
+    ctx.strokeStyle = orientHovered ? "#34d399" : "rgba(148, 163, 184, 0.36)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "600 10.5px system-ui, -apple-system, sans-serif";
+    const orientText =
+      settings.orientationMode === "LANDSCAPE"
+        ? "🔄 Orientasi: LANDSCAPE"
+        : settings.orientationMode === "PORTRAIT"
+          ? "🔄 Orientasi: PORTRAIT"
+          : "🔄 Orientasi: OTOMATIS";
+    ctx.fillText(orientText, centerX, orientBadgeY + orientBadgeH / 2);
+
     // 3 Tombol Utama: PLAY, LOAD SAVE GAME, PENGATURAN
     const btnW = Math.min(310, w - 48);
     const btnH = isShortLandscape ? 42 : 54;
     const btnGap = isShortLandscape ? 8 : 14;
-    const startY = titleY + (isPortrait ? 78 : isShortLandscape ? 54 : 76);
+    const startY = titleY + (isPortrait ? 106 : isShortLandscape ? 78 : 104);
     const btnX = centerX - btnW / 2;
 
     const saves = getAllSaves();
@@ -5348,57 +4742,67 @@
   // =========================================================================
   // 14. MAIN RENDER LOOP (REAL-TIME SKY, WEATHER RAIN/CLOUDS & LIGHTING)
   // =========================================================================
-  function applyCanvasTransform() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (isVirtualRotated) {
-      ctx.setTransform(0, -dpr, dpr, 0, 0, canvas.height);
-    } else {
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-  }
-
   function resize() {
     const vv = window.visualViewport;
     const rect = canvas.getBoundingClientRect();
-    const rawW = Math.max(1, Math.round(vv ? vv.width : rect.width || window.innerWidth));
-    const rawH = Math.max(1, Math.round(vv ? vv.height : rect.height || window.innerHeight));
-
-    const hasNativeBridge = Boolean(getAndroidBridge());
-    const wantLandscape = settings.orientationMode === "LANDSCAPE" && rawH > rawW;
-    const wantPortrait = settings.orientationMode === "PORTRAIT" && rawW > rawH;
-    isVirtualRotated = !nativeOrientationLocked && !hasNativeBridge && (wantLandscape || wantPortrait);
-
-    if (isVirtualRotated) {
-      viewW = rawH;
-      viewH = rawW;
-    } else {
-      viewW = rawW;
-      viewH = rawH;
-    }
+    const rawW = vv ? vv.width : rect.width || window.innerWidth;
+    const rawH = vv ? vv.height : rect.height || window.innerHeight;
+    physW = Math.max(320, Math.round(rawW || 360));
+    physH = Math.max(320, Math.round(rawH || 640));
+    recomputeVirtualViewport();
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(rawW * dpr);
-    canvas.height = Math.floor(rawH * dpr);
-    applyCanvasTransform();
+    canvas.width = Math.max(1, Math.floor(physW * dpr));
+    canvas.height = Math.max(1, Math.floor(physH * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
   window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", () => {
+    setTimeout(resize, 60);
+  });
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", resize);
   }
-  applyOrientationSetting(false);
+  resize();
+  applyScreenOrientationLock(settings.orientationMode);
 
-  function drawCloud(x, y, scale, cloudDarkness) {
+  function drawCloud(x, y, scale, cloudDarkness, lighting = null) {
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(scale, scale);
-    const alpha = 0.22 + cloudDarkness * 0.45;
-    const lum = Math.round(255 - cloudDarkness * 165);
-    ctx.fillStyle = `rgba(${lum}, ${lum}, ${Math.min(255, lum + 12)}, ${alpha})`;
+
+    const dayFactor = lighting ? lighting.dayFactor : 0.7;
+    const twilight = lighting ? lighting.twilight : 0.0;
+    const nightAmt = 1.0 - dayFactor;
+
+    let r = 250;
+    let gCol = 252;
+    let bCol = 255;
+
+    r = r * (1 - nightAmt * 0.68) + 38 * (nightAmt * 0.68);
+    gCol = gCol * (1 - nightAmt * 0.64) + 52 * (nightAmt * 0.64);
+    bCol = bCol * (1 - nightAmt * 0.52) + 84 * (nightAmt * 0.52);
+
+    if (twilight > 0.01) {
+      r = Math.min(255, r + twilight * 28);
+      gCol = Math.max(40, gCol - twilight * 32);
+      bCol = Math.max(40, bCol - twilight * 58);
+    }
+
+    const darkFactor = Math.min(1, cloudDarkness * 0.75);
+    r = Math.round(r * (1 - darkFactor * 0.45));
+    gCol = Math.round(gCol * (1 - darkFactor * 0.45));
+    bCol = Math.round(bCol * (1 - darkFactor * 0.42));
+
+    const alpha = Math.max(0.45, Math.min(0.92, 0.55 + cloudDarkness * 0.25 + nightAmt * 0.12));
+    ctx.fillStyle = `rgba(${r}, ${gCol}, ${bCol}, ${alpha})`;
+
     ctx.beginPath();
-    ctx.arc(0, 0, 24, 0, Math.PI * 2);
-    ctx.arc(22, -6, 28, 0, Math.PI * 2);
-    ctx.arc(48, 0, 22, 0, Math.PI * 2);
-    ctx.closePath();
+    ctx.roundRect(-34, -4, 98, 22, 11);
+    ctx.arc(-14, -4, 15, 0, Math.PI * 2);
+    ctx.arc(8, -10, 21, 0, Math.PI * 2);
+    ctx.arc(34, -13, 24, 0, Math.PI * 2);
+    ctx.arc(54, -5, 14, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -5408,14 +4812,15 @@
     ctx.translate(bus.x, bus.y);
     ctx.rotate(bus.angle);
 
-    ctx.fillStyle = "rgba(9, 13, 22, 0.42)";
+    ctx.fillStyle = "rgba(15, 23, 42, 0.34)";
     ctx.beginPath();
-    ctx.ellipse(2, 0, 118, 3.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(2, 0, 118, 3.6, 0, 0, Math.PI * 2);
     ctx.fill();
 
     const idleVibY = !ss ? Math.sin(simTime * 48) * 0.35 : 0;
 
     ctx.save();
+    ctx.globalAlpha = 1.0;
     ctx.translate(0, -12 + idleVibY);
     ctx.rotate(bus.pitch);
     ctx.translate(0, 12);
@@ -5452,21 +4857,21 @@
   }
 
   const SKY_PALETTES_DAY = [
-    { top: [15, 41, 74], mid: [29, 78, 216], bot: [96, 165, 250] },
-    { top: [15, 41, 74], mid: [3, 105, 161], bot: [125, 211, 252] },
-    { top: [9, 21, 43], mid: [30, 58, 138], bot: [59, 130, 246] },
+    { top: [30, 64, 124], mid: [59, 130, 246], bot: [186, 230, 253] },
+    { top: [30, 64, 124], mid: [14, 165, 233], bot: [224, 242, 254] },
+    { top: [23, 37, 84], mid: [37, 99, 235], bot: [147, 197, 253] },
   ];
 
   const SKY_PALETTE_NIGHT = {
-    top: [11, 22, 52],
-    mid: [20, 38, 82],
-    bot: [32, 58, 114],
+    top: [9, 17, 38],
+    mid: [17, 31, 66],
+    bot: [28, 49, 96],
   };
 
   const SKY_PALETTE_OVERCAST = {
-    top: [30, 41, 59],
-    mid: [51, 65, 85],
-    bot: [71, 85, 105],
+    top: [51, 65, 85],
+    mid: [71, 85, 105],
+    bot: [100, 116, 139],
   };
 
   const FAR_TILES = [farMountainTile, farVillageTile, farCityTile];
@@ -5508,16 +4913,27 @@
     const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 1 / 60));
     const stepScale = dt * 60;
 
-    applyCanvasTransform();
+    recomputeVirtualViewport();
     stepSimulation(dt, stepScale);
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (virtualRot === 1) {
+      ctx.translate(physW, 0);
+      ctx.rotate(Math.PI / 2);
+    } else if (virtualRot === -1) {
+      ctx.translate(0, physH);
+      ctx.rotate(-Math.PI / 2);
+    }
 
     const w = viewW;
     const h = viewH;
-    const isPortrait = h > w;
+    const isPortrait = getEffectivePortrait(w, h);
     const zoneBlend = getZoneBlend(bus.x);
     const lighting = getLightingState();
 
-    // 1. Dynamic Real-Time Sky Gradient
+    // 1. Realistic Smooth Sky Gradient
     const skyA = SKY_PALETTES_DAY[zoneBlend.zoneA];
     const skyB = SKY_PALETTES_DAY[zoneBlend.zoneB];
     const parseRgb = (str) => str.match(/\d+/g).map(Number);
@@ -5537,7 +4953,7 @@
     const finalMid = lerpRgb(dayMid, SKY_PALETTE_NIGHT.mid, nightAmt);
     const finalBot = lerpRgb(dayBot, SKY_PALETTE_NIGHT.bot, nightAmt);
 
-    const skyGrad = ctx.createLinearGradient(0, 0, 0, h * 0.72);
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, h * 0.78);
     skyGrad.addColorStop(0, finalTop);
     skyGrad.addColorStop(0.55, finalMid);
     skyGrad.addColorStop(1, finalBot);
@@ -5545,28 +4961,37 @@
     ctx.fillRect(0, 0, w, h);
 
     if (lighting.twilight > 0.02) {
-      const sunsetGrad = ctx.createLinearGradient(0, h * 0.15, 0, h * 0.65);
-      sunsetGrad.addColorStop(0, "rgba(251, 146, 60, 0)");
-      sunsetGrad.addColorStop(0.6, `rgba(249, 115, 22, ${lighting.twilight * 0.34})`);
-      sunsetGrad.addColorStop(1, `rgba(253, 224, 71, ${lighting.twilight * 0.25})`);
-      ctx.fillStyle = sunsetGrad;
-      ctx.fillRect(0, 0, w, h * 0.65);
+      const twGrad = ctx.createLinearGradient(0, h * 0.2, 0, h * 0.72);
+      twGrad.addColorStop(0, "rgba(249, 115, 22, 0)");
+      twGrad.addColorStop(0.6, `rgba(251, 146, 60, ${lighting.twilight * 0.28})`);
+      twGrad.addColorStop(1, `rgba(253, 186, 116, ${lighting.twilight * 0.38})`);
+      ctx.fillStyle = twGrad;
+      ctx.fillRect(0, 0, w, h * 0.72);
     }
 
-    if (lighting.dayFactor < 0.35 && weatherCloudiness < 0.6) {
-      const starAlpha = (0.35 - lighting.dayFactor) * 2.4 * (1 - weatherCloudiness);
-      ctx.fillStyle = `rgba(248, 250, 252, ${Math.min(0.85, starAlpha)})`;
-      for (let s = 0; s < 36; s++) {
-        const sx = (hashSeed(s * 13 + 1) * w + bus.x * 0.01) % w;
-        const sy = hashSeed(s * 13 + 2) * (h * 0.36);
-        const sr = 0.8 + (s % 3) * 0.5;
+    if (lighting.dayFactor < 0.42 && weatherCloudiness < 0.72) {
+      const baseStarAlpha = Math.min(0.95, ((0.42 - lighting.dayFactor) / 0.36) * 0.92 * (1 - weatherCloudiness * 0.75));
+      for (let s = 0; s < 64; s++) {
+        const rawX = (hashSeed(s * 13 + 1) * w - (bus.x * 0.008) % w + w) % w;
+        const sy = hashSeed(s * 13 + 2) * (h * 0.40);
+        const sr = 0.95 + (s % 4) * 0.45;
+        const twinkle = 0.65 + 0.35 * Math.sin(simTime * (1.6 + (s % 5) * 0.45) + s * 1.3);
+        const sAlpha = Math.max(0.08, Math.min(1.0, baseStarAlpha * twinkle));
+
+        ctx.fillStyle = `rgba(248, 250, 252, ${sAlpha.toFixed(3)})`;
         ctx.beginPath();
-        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.arc(rawX, sy, sr, 0, Math.PI * 2);
         ctx.fill();
+
+        if (s % 7 === 0 && sAlpha > 0.45) {
+          ctx.fillStyle = `rgba(224, 242, 254, ${(sAlpha * 0.25).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(rawX, sy, sr * 2.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
-    // Real-time Sun & Moon Arc across sky (06:00 -> 18:00 Matahari, 18:00 -> 06:00 Bulan)
     if (dayPhase >= 0.22 && dayPhase <= 0.78 && weatherCloudiness < 0.85) {
       const sunProg = Math.max(0, Math.min(1, (dayPhase - 0.22) / 0.56));
       const sunX = w * (0.14 + sunProg * 0.72);
@@ -5574,25 +4999,39 @@
       const sunY = (isPortrait ? h * 0.28 : h * 0.34) - sunArc * (isPortrait ? h * 0.16 : h * 0.20);
       const sunAlpha = Math.min(1, lighting.dayFactor * 1.3) * (1 - weatherCloudiness * 0.8);
 
-      ctx.fillStyle = `rgba(254, 249, 195, ${0.9 * sunAlpha})`;
+      const sunHalo = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 125);
+      sunHalo.addColorStop(0, `rgba(255, 251, 235, ${0.95 * sunAlpha})`);
+      sunHalo.addColorStop(0.22, `rgba(254, 240, 138, ${0.42 * sunAlpha})`);
+      sunHalo.addColorStop(0.6, `rgba(253, 224, 71, ${0.12 * sunAlpha})`);
+      sunHalo.addColorStop(1, "rgba(253, 224, 71, 0)");
+      ctx.fillStyle = sunHalo;
       ctx.beginPath();
-      ctx.arc(sunX, sunY, 24, 0, Math.PI * 2);
+      ctx.arc(sunX, sunY, 125, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = `rgba(254, 249, 195, ${0.18 * sunAlpha})`;
-      ctx.beginPath();
-      ctx.arc(sunX, sunY, 44, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (lighting.dayFactor <= 0.25 && weatherCloudiness < 0.75) {
+    } else if (lighting.dayFactor <= 0.32 && weatherCloudiness < 0.80) {
       const nightProg = dayPhase > 0.75 ? (dayPhase - 0.75) / 0.5 : (dayPhase + 0.25) / 0.5;
-      const moonX = w * (0.16 + Math.max(0, Math.min(1, nightProg)) * 0.68);
+      const moonX = w * (0.18 + Math.max(0, Math.min(1, nightProg)) * 0.64);
       const moonArc = Math.sin(Math.max(0, Math.min(1, nightProg)) * Math.PI);
-      const moonY = (isPortrait ? h * 0.26 : h * 0.30) - moonArc * (isPortrait ? h * 0.14 : h * 0.18);
-      const moonAlpha = Math.min(1, (0.25 - lighting.dayFactor) * 4) * (1 - weatherCloudiness);
+      const moonY = (isPortrait ? h * 0.22 : h * 0.25) - moonArc * (isPortrait ? h * 0.11 : h * 0.14);
+      const moonAlpha = Math.min(1, ((0.32 - lighting.dayFactor) / 0.22) * 1.15) * (1 - weatherCloudiness * 0.75);
 
-      ctx.fillStyle = `rgba(226, 232, 240, ${0.85 * moonAlpha})`;
+      ctx.save();
+      const moonOuterGlow = ctx.createRadialGradient(moonX, moonY, 10, moonX, moonY, 130);
+      moonOuterGlow.addColorStop(0, `rgba(255, 255, 255, ${0.95 * moonAlpha})`);
+      moonOuterGlow.addColorStop(0.18, `rgba(224, 242, 254, ${0.58 * moonAlpha})`);
+      moonOuterGlow.addColorStop(0.50, `rgba(147, 197, 253, ${0.22 * moonAlpha})`);
+      moonOuterGlow.addColorStop(1, "rgba(147, 197, 253, 0)");
+      ctx.fillStyle = moonOuterGlow;
       ctx.beginPath();
-      ctx.arc(moonX, moonY, 18, 0, Math.PI * 2);
+      ctx.arc(moonX, moonY, 130, 0, Math.PI * 2);
       ctx.fill();
+
+      // Piringan bulan terang di pusat cahaya
+      ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, moonAlpha * 1.1)})`;
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
 
     const cloudCount = weatherCloudiness > 0.3 ? 6 : 2;
@@ -5603,25 +5042,28 @@
       const cloudDrift = (((simTime * speedMult + bus.x * 0.04) % (w + 280)) + (w + 280)) % (w + 280);
       const cx = ((w * offsetFrac - cloudDrift) + w + 280) % (w + 280) - 120;
       const cy = baseCloudY + (c % 3) * 24;
-      drawCloud(cx, cy, 0.85 + (c % 3) * 0.28, weatherCloudiness);
+      drawCloud(cx, cy, 0.85 + (c % 3) * 0.28, weatherCloudiness, lighting);
     }
 
     const camX = bus.x - w * (isPortrait ? 0.44 : 0.38);
     const camY = bus.y - h * (isPortrait ? 0.58 : 0.55);
 
-    // 2. Multi-Biome Parallax Background
+    // 2. Multi-Biome Parallax Background (Flat 2D Minimalist)
     const horizonY = bus.y - camY + 48;
     const farShift = camX * 0.18;
     const nearShift = camX * 0.42;
 
-    drawParallaxLayer(FAR_TILES[zoneBlend.zoneA], farShift, horizonY, 30, w, 1.0);
-    if (zoneBlend.t > 0.001) {
-      drawParallaxLayer(FAR_TILES[zoneBlend.zoneB], farShift, horizonY, 30, w, zoneBlend.t);
+    const alphaA = zoneBlend.t > 0.001 ? 1.0 - zoneBlend.t * 0.45 : 1.0;
+    const alphaB = zoneBlend.t > 0.001 ? smoothstep(zoneBlend.t) : 0.0;
+
+    drawParallaxLayer(FAR_TILES[zoneBlend.zoneA], farShift, horizonY, 30, w, alphaA);
+    if (alphaB > 0.001) {
+      drawParallaxLayer(FAR_TILES[zoneBlend.zoneB], farShift, horizonY, 30, w, alphaB);
     }
 
-    drawParallaxLayer(NEAR_TILES[zoneBlend.zoneA], nearShift, horizonY, 24, w, 1.0);
-    if (zoneBlend.t > 0.001) {
-      drawParallaxLayer(NEAR_TILES[zoneBlend.zoneB], nearShift, horizonY, 24, w, zoneBlend.t);
+    drawParallaxLayer(NEAR_TILES[zoneBlend.zoneA], nearShift, horizonY, 24, w, alphaA);
+    if (alphaB > 0.001) {
+      drawParallaxLayer(NEAR_TILES[zoneBlend.zoneB], nearShift, horizonY, 24, w, alphaB);
     }
 
     // 3. World Space
@@ -5654,79 +5096,156 @@
 
     ctx.restore();
 
-    // 4. Balanced Atmospheric Night Gradient (Tidak Terlalu Gelap) & Additive World Light Pass
+    // 4. Realistic Atmospheric Night Shading
     if (lighting.darkness > 0.015) {
       ctx.save();
-      const nightGrad = ctx.createLinearGradient(0, 0, 0, h);
-      nightGrad.addColorStop(0.0, `rgba(8, 16, 38, ${lighting.darkness * 0.95})`);
-      nightGrad.addColorStop(0.55, `rgba(12, 24, 54, ${lighting.darkness * 0.65})`);
-      nightGrad.addColorStop(1.0, `rgba(15, 28, 62, ${lighting.darkness * 0.42})`);
-      ctx.fillStyle = nightGrad;
+      const nightShade = ctx.createLinearGradient(0, 0, 0, h);
+      nightShade.addColorStop(0, `rgba(7, 13, 30, ${lighting.darkness * 0.78})`);
+      nightShade.addColorStop(1, `rgba(12, 22, 48, ${lighting.darkness * 0.64})`);
+      ctx.fillStyle = nightShade;
       ctx.fillRect(0, 0, w, h);
       ctx.restore();
     }
 
-    // 4B. Clean World-Space Streetlight & Bus Stop Illumination (Soft & Crisp)
-    if (lighting.lampsOn) {
+    // 4B. Smooth Neon Streetlight & Architectural Sign Illumination (No Cones, Smooth Gradation)
+    if (lighting.lampsOn && lighting.neonIntensity > 0.02) {
       ctx.save();
       ctx.translate(-camX, -camY);
       ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = Math.min(0.88, 0.42 + lighting.neonIntensity * 0.46);
 
+      const slFirst = Math.floor((camX - 240) / STREETLIGHT_SPACING);
+      const slLast = Math.ceil((camX + w + 240) / STREETLIGHT_SPACING);
+
+      // 1. Efek Cahaya Neon Smooth pada Tiang Lampu Jalan (PJU) — tanpa sorot cone
+      for (let slot = slFirst; slot <= slLast; slot++) {
+        const info = getStreetlightWorldInfo(slot);
+        if (!info) continue;
+
+        const lx = info.lampX;
+        const ly = info.lampY;
+        const pal = info.palette;
+
+        // A. Pendaran halo neon smooth bertingkat dengan falloff halus tanpa tepi tajam
+        const smoothHalo = ctx.createRadialGradient(lx, ly + 4, 2, lx, ly + 8, 72);
+        smoothHalo.addColorStop(0, pal.glowInner);
+        smoothHalo.addColorStop(0.22, pal.glowMid);
+        smoothHalo.addColorStop(0.55, pal.beamMid);
+        smoothHalo.addColorStop(1, pal.glowOuter);
+        ctx.fillStyle = smoothHalo;
+        ctx.beginPath();
+        ctx.arc(lx, ly + 8, 72, 0, Math.PI * 2);
+        ctx.fill();
+
+        // B. Tabung lampu neon dengan transisi soft blur
+        ctx.save();
+        ctx.shadowColor = pal.tubeEdge;
+        ctx.shadowBlur = 14;
+        ctx.strokeStyle = pal.tubeCore;
+        ctx.lineWidth = 3.0;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(lx - 6.5, ly);
+        ctx.lineTo(lx + 6.5, ly);
+        ctx.stroke();
+        ctx.restore();
+
+
+      }
+
+      // 2. Efek Neon Smooth Papan Bangunan Perkotaan (mengikuti posisi papan & kemiringan jalan bangunan)
       const propSpacing = 320;
       const firstSlot = Math.floor((camX - 300) / propSpacing);
       const lastSlot = Math.ceil((camX + w + 300) / propSpacing);
-      const neonColors = [
-        "rgba(56, 189, 248, 0.24)",
-        "rgba(244, 63, 94, 0.24)",
-        "rgba(52, 211, 153, 0.22)",
-        "rgba(250, 204, 21, 0.24)",
+      const neonPalette = [
+        { core: "rgba(224, 242, 254, 0.90)", glow: "#38bdf8", mid: "rgba(56, 189, 248, 0.34)", soft: "rgba(56, 189, 248, 0.12)", outer: "rgba(14, 165, 233, 0)" },
+        { core: "rgba(255, 228, 230, 0.90)", glow: "#fb7185", mid: "rgba(251, 113, 133, 0.32)", soft: "rgba(251, 113, 133, 0.11)", outer: "rgba(244, 63, 94, 0)" },
+        { core: "rgba(209, 250, 229, 0.90)", glow: "#34d399", mid: "rgba(52, 211, 153, 0.32)", soft: "rgba(52, 211, 153, 0.11)", outer: "rgba(16, 185, 129, 0)" },
+        { core: "rgba(254, 249, 195, 0.90)", glow: "#facc15", mid: "rgba(250, 204, 21, 0.32)", soft: "rgba(250, 204, 21, 0.11)", outer: "rgba(234, 179, 8, 0)" },
       ];
 
       for (let slot = firstSlot; slot <= lastSlot; slot++) {
         const px = slot * propSpacing + 90;
         if (isNearAnyBusStop(px, 240)) continue;
         const { zoneA, zoneB, t } = getZoneBlend(px);
-        const zone = hashSeed(slot * 7 + 9) < t ? zoneB : zoneA;
-        if (zone === 2) {
-          const roadInfo = getRoadAtX(px, -74);
-          const lx = px + 53;
-          const ly = roadInfo.y - 83;
+        const rMix = hashSeed(slot * 7 + 9);
+        const zone = rMix < t ? zoneB : zoneA;
+        const r1 = hashSeed(slot * 3 + 1);
+        const r2 = hashSeed(slot * 3 + 2);
 
-          const pjuCone = ctx.createLinearGradient(lx, ly, lx, ly + 115);
-          pjuCone.addColorStop(0, "rgba(254, 240, 138, 0.22)");
-          pjuCone.addColorStop(0.65, "rgba(254, 240, 138, 0.07)");
-          pjuCone.addColorStop(1, "rgba(254, 240, 138, 0.0)");
-          ctx.fillStyle = pjuCone;
+        // Hanya render neon jika memang sedang berada di zona kota (zone === 2) dan punya bangunan (r1 < 0.72)
+        // Fade smooth berdasarkan jarak tepi layar + transisi zona agar selalu menempel pada bangunan yang tampil
+        if (zone === 2 && r1 < 0.72) {
+          const edgeFadeX = Math.min(1, Math.max(0, Math.min((px - (camX - 180)) / 90, ((camX + w + 180) - px) / 90)));
+          const zoneFade = zoneB === 2 && zoneA !== 2 ? smoothstep(t) : zoneA === 2 && zoneB !== 2 ? 1.0 - smoothstep(t) : 1.0;
+          const signFade = edgeFadeX * zoneFade;
+          if (signFade <= 0.02) continue;
+
+          const rh = r2 > 0.5 ? 74 : 56;
+          const roadInfo = getRoadAtX(px, -74);
+          const nTheme = neonPalette[Math.abs(slot) % neonPalette.length];
+          const signLocalY = -(rh + 4);
+
+          ctx.save();
+          ctx.globalAlpha *= signFade;
+          ctx.translate(px, roadInfo.y);
+          ctx.rotate(roadInfo.angle * 0.35);
+
+          const signGlow = ctx.createRadialGradient(0, signLocalY, 4, 0, signLocalY, 54);
+          signGlow.addColorStop(0, nTheme.mid);
+          signGlow.addColorStop(0.5, nTheme.soft);
+          signGlow.addColorStop(1, nTheme.outer);
+          ctx.fillStyle = signGlow;
           ctx.beginPath();
-          ctx.moveTo(lx - 3, ly);
-          ctx.lineTo(lx + 3, ly);
-          ctx.lineTo(lx + 42, ly + 115);
-          ctx.lineTo(lx - 42, ly + 115);
-          ctx.closePath();
+          ctx.ellipse(0, signLocalY, 54, 16, 0, 0, Math.PI * 2);
           ctx.fill();
 
-          if (hashSeed(slot * 3 + 1) < 0.72) {
-            const nCol = neonColors[Math.abs(slot) % neonColors.length];
-            ctx.fillStyle = nCol;
-            ctx.beginPath();
-            ctx.roundRect(px - 44, roadInfo.y - 29, 88, 10, 4);
-            ctx.fill();
-          }
+          ctx.save();
+          ctx.shadowColor = nTheme.glow;
+          ctx.shadowBlur = 10;
+          ctx.strokeStyle = nTheme.core;
+          ctx.lineWidth = 2.0;
+          ctx.beginPath();
+          ctx.roundRect(-36, signLocalY - 3, 72, 6, 3);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.restore();
         }
       }
 
+      // 3. Efek Neon Smooth Kanopi Halte Bus (diposisikan di bawah atap y = -40 agar tidak menutupi papan nama halte)
       for (let i = 0; i < busStops.length; i++) {
         const stop = busStops[i];
         if (stop.x < camX - 320 || stop.x > camX + w + 320) continue;
-        const sRoad = getRoadAtX(stop.x, -66);
-        const hGlow = ctx.createRadialGradient(stop.x, sRoad.y - 36, 6, stop.x, sRoad.y - 18, 85);
-        hGlow.addColorStop(0, "rgba(125, 211, 252, 0.22)");
-        hGlow.addColorStop(0.55, "rgba(56, 189, 248, 0.07)");
-        hGlow.addColorStop(1, "rgba(56, 189, 248, 0.0)");
-        ctx.fillStyle = hGlow;
+        const sRoad = getRoadAtX(stop.x, -72);
+
+        ctx.save();
+        ctx.translate(stop.x, sRoad.y);
+        ctx.rotate(sRoad.angle);
+
+        const stopGlow = ctx.createRadialGradient(0, -40, 4, 0, -40, 74);
+        stopGlow.addColorStop(0, "rgba(125, 211, 252, 0.28)");
+        stopGlow.addColorStop(0.5, "rgba(56, 189, 248, 0.09)");
+        stopGlow.addColorStop(1, "rgba(56, 189, 248, 0)");
+        ctx.fillStyle = stopGlow;
         ctx.beginPath();
-        ctx.arc(stop.x, sRoad.y - 24, 85, 0, Math.PI * 2);
+        ctx.arc(0, -40, 74, 0, Math.PI * 2);
         ctx.fill();
+
+        ctx.save();
+        ctx.shadowColor = "#38bdf8";
+        ctx.shadowBlur = 10;
+        ctx.strokeStyle = "rgba(224, 242, 254, 0.90)";
+        ctx.lineWidth = 2.0;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(-54, -40);
+        ctx.lineTo(54, -40);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.restore();
       }
 
       ctx.restore();
@@ -5734,7 +5253,7 @@
 
     if (lightningFlash > 0.01) {
       ctx.save();
-      ctx.fillStyle = `rgba(224, 242, 254, ${lightningFlash * 0.45})`;
+      ctx.fillStyle = `rgba(255, 255, 255, ${lightningFlash * 0.35})`;
       ctx.fillRect(0, 0, w, h);
       ctx.restore();
     }
@@ -5745,27 +5264,27 @@
     // 6. UI Layer berdasarkan gameState
     if (gameState === "MENU") {
       drawMainMenuOverlay(w, h, lighting);
+      ctx.restore();
       requestAnimationFrame(render);
       return;
     }
 
     // Gameplay HUD
     menuButtons = [];
-    drawTopInfoHud(w, lighting);
-
     const hud = computeHudLayout(w, h);
     hitboxes = hud;
+    drawTopInfoHud(w, lighting, hud);
 
     drawVectorPedal(hud.rem, "REM", remPressed, "#f87171");
-    drawVectorPedal(hud.gas, "GAS", gasPressed, "#38bdf8");
+    drawVectorPedal(hud.gas, "GAS", gasPressed, "#10b981");
 
     drawVectorButton(
       hud.horn,
       horn,
-      horn ? "rgba(254, 240, 138, 0.90)" : "rgba(255, 255, 255, 0.62)",
-      horn ? "#eab308" : "rgba(255, 255, 255, 0.82)",
+      horn ? "rgba(120, 53, 15, 0.88)" : "rgba(15, 23, 42, 0.66)",
+      horn ? "#fbbf24" : "rgba(148, 163, 184, 0.36)",
       (g, bw, bh) => {
-        g.fillStyle = horn ? "#b45309" : "#0f172a";
+        g.fillStyle = horn ? "#fde047" : "#f8fafc";
         const cx = bw / 2, cy = bh / 2;
         g.beginPath();
         g.moveTo(cx - 9, cy - 3.5);
@@ -5782,16 +5301,15 @@
     drawPhysicsGearbox(hud.shifter);
     drawVectorSpeedometer(hud.spm);
 
-    // Tombol Mekanik Pintu Bus (PINTU) — Mode Terang Transparan
     drawVectorButton(
       hud.door,
       doorOpen,
-      doorOpen ? "rgba(209, 250, 229, 0.90)" : "rgba(255, 255, 255, 0.62)",
-      doorOpen ? "#10b981" : "rgba(255, 255, 255, 0.82)",
+      doorOpen ? "rgba(6, 78, 59, 0.88)" : "rgba(15, 23, 42, 0.66)",
+      doorOpen ? "#34d399" : "rgba(148, 163, 184, 0.36)",
       (g, bw, bh) => {
         const cx = bw / 2;
         const cy = bh / 2 - 3;
-        const strokeCol = doorOpen ? "#047857" : "#0f172a";
+        const strokeCol = doorOpen ? "#6ee7b7" : "#f8fafc";
 
         g.strokeStyle = strokeCol;
         g.lineWidth = 1.6;
@@ -5800,11 +5318,11 @@
         g.stroke();
 
         const gapOpen = doorOpen ? 4.5 : 0.8;
-        g.fillStyle = doorOpen ? "#059669" : "#475569";
+        g.fillStyle = doorOpen ? "#34d399" : "#94a3b8";
         g.fillRect(cx - 6.5, cy - 6.5, 6 - gapOpen * 0.6, 12);
         g.fillRect(cx + 0.5 + gapOpen * 0.6, cy - 6.5, 6 - gapOpen * 0.6, 12);
 
-        g.fillStyle = doorOpen ? "#047857" : "#0f172a";
+        g.fillStyle = doorOpen ? "#6ee7b7" : "#f8fafc";
         g.font = "600 6.5px system-ui, -apple-system, sans-serif";
         g.textAlign = "center";
         g.textBaseline = "bottom";
@@ -5816,11 +5334,11 @@
     drawVectorButton(
       hud.ss,
       engineRunning,
-      engineRunning ? "rgba(224, 242, 254, 0.90)" : "rgba(255, 255, 255, 0.62)",
-      engineRunning ? "#0284c7" : "rgba(255, 255, 255, 0.82)",
+      engineRunning ? "rgba(6, 78, 59, 0.88)" : "rgba(15, 23, 42, 0.66)",
+      engineRunning ? "#34d399" : "rgba(148, 163, 184, 0.36)",
       (g, bw, bh) => {
         const cx = bw / 2, cy = bh / 2, r = 8;
-        g.strokeStyle = engineRunning ? "#0284c7" : "#0f172a";
+        g.strokeStyle = engineRunning ? "#34d399" : "#f8fafc";
         g.lineWidth = 2.0;
         g.lineCap = "round";
         g.beginPath();
@@ -5838,6 +5356,7 @@
       drawPauseOverlay(w, h);
     }
 
+    ctx.restore();
     requestAnimationFrame(render);
   }
 
