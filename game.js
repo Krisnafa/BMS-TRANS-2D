@@ -1,6 +1,6 @@
 (() => {
   const canvas = document.getElementById("gameCanvas");
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d");
 
   // Hilangkan kilatan layar biru muda transparan bawaan WebView/browser saat canvas disentuh
   canvas.style.webkitTapHighlightColor = "transparent";
@@ -82,13 +82,65 @@
   let menuButtons = [];
   let hoveredButtonId = null;
 
-  const MAX_SPEED_KMH = 70.0;
-  const MAX_REV_SPEED_KMH = 25.0;
   const SPEEDO_DISPLAY_MAX = 250.0;
+  const MAX_SPEED_KMH = SPEEDO_DISPLAY_MAX; // Sinkron dengan skala maksimum speedometer (250 KM/H)
+  const MAX_REV_SPEED_KMH = 25.0;
   const WORLD_PX_PER_KMH = 0.115;
-  const PX_PER_KM = 2500;
+  const MAX_RENDER_DPR = 3.0; // Native HiDPI sharpness penuh + optimasi batching & sprite cache agar tetap 60 FPS
 
-  let speed = 0.0;       // range -25 .. 70 (KM/H)
+  // Cache offscreen sprite untuk radial glow agar tidak membuat gradient atau blur tiap frame
+  const glowSpriteCache = new Map();
+  function getCachedGlowSprite(key, stops) {
+    let sprite = glowSpriteCache.get(key);
+    if (sprite) return sprite;
+    const size = 128;
+    const half = size * 0.5;
+    const off = document.createElement("canvas");
+    off.width = size;
+    off.height = size;
+    const octx = off.getContext("2d");
+    const grad = octx.createRadialGradient(half, half, 1, half, half, half);
+    for (let i = 0; i < stops.length; i++) {
+      grad.addColorStop(stops[i][0], stops[i][1]);
+    }
+    octx.fillStyle = grad;
+    octx.fillRect(0, 0, size, size);
+    glowSpriteCache.set(key, off);
+    return off;
+  }
+
+  function drawCachedGlow(targetCtx, cx, cy, rx, ry, key, stops) {
+    const sprite = getCachedGlowSprite(key, stops);
+    targetCtx.drawImage(sprite, cx - rx, cy - ry, rx * 2, ry * 2);
+  }
+
+  function drawNeonTubeFast(targetCtx, x1, y1, x2, y2, coreColor, glowColor, width = 2.6) {
+    targetCtx.lineCap = "round";
+    targetCtx.strokeStyle = glowColor;
+    targetCtx.lineWidth = width * 2.8;
+    targetCtx.beginPath();
+    targetCtx.moveTo(x1, y1);
+    targetCtx.lineTo(x2, y2);
+    targetCtx.stroke();
+
+    targetCtx.strokeStyle = coreColor;
+    targetCtx.lineWidth = width;
+    targetCtx.beginPath();
+    targetCtx.moveTo(x1, y1);
+    targetCtx.lineTo(x2, y2);
+    targetCtx.stroke();
+  }
+  const PX_PER_KM = 2500;
+  const CAMERA_ZOOM = 0.65; // Zoom-out 35% untuk pandangan sekitar yang lebih luas
+
+  const MAX_FUEL = 100.0;
+  const FUEL_PRICE_PER_PERCENT = 1500; // Rp 1.500 per 1% BBM
+  let fuel = 88.0;
+  let isRefueling = false;
+  let fuelWarningCooldown = 0.0;
+  let spbuHintCooldown = 0.0;
+
+  let speed = 0.0;       // range -25 .. 250 (KM/H)
   let R_D = false;       // false = R (reverse), true = D (drive)
   let N = true;          // true = Neutral
   let n = 0.0;           // neutral rev counter (0 .. 2)
@@ -99,15 +151,34 @@
   let doorProgress = 0.0; // 0.0 (tertutup) .. 1.0 (terbuka penuh)
   let doorHintCooldown = 0.0;
 
-  // Physics-based Gearbox Shifter State (Slot 0 = D, Slot 1 = N, Slot 2 = R)
-  let shifterTargetSlot = 1;
-  let shifterPos = 1.0;
-  let shifterVel = 0.0;
+  // 6-Speed Manual Transmission & Clutch State ("R", "N", "1", "2", "3", "4", "5", "6")
+  const GEAR_ORDER = ["R", "N", "1", "2", "3", "4", "5", "6"];
+  const GEAR_SPECS = {
+    R:   { label: "R", maxSpeed: 25,  minSpeed: 0,  peakAccel: 0.17,  engineBrake: 0.11,  gateCol: 3, gateRow: 1, color: "#f87171" },
+    N:   { label: "N", maxSpeed: 0,   minSpeed: 0,  peakAccel: 0,     engineBrake: 0,     gateCol: 3, gateRow: 0, color: "#fbbf24" },
+    "1": { label: "1", maxSpeed: 20,  minSpeed: 0,  peakAccel: 0.34,  engineBrake: 0.12,  gateCol: 0, gateRow: 0, color: "#34d399" },
+    "2": { label: "2", maxSpeed: 40,  minSpeed: 8,  peakAccel: 0.29,  engineBrake: 0.095, gateCol: 0, gateRow: 1, color: "#34d399" },
+    "3": { label: "3", maxSpeed: 55,  minSpeed: 22, peakAccel: 0.245, engineBrake: 0.078, gateCol: 1, gateRow: 0, color: "#38bdf8" },
+    "4": { label: "4", maxSpeed: 70,  minSpeed: 36, peakAccel: 0.20,  engineBrake: 0.064, gateCol: 1, gateRow: 1, color: "#38bdf8" },
+    "5": { label: "5", maxSpeed: 100, minSpeed: 52, peakAccel: 0.165, engineBrake: 0.052, gateCol: 2, gateRow: 0, color: "#a78bfa" },
+    "6": { label: "6", maxSpeed: 200, minSpeed: 75, peakAccel: 0.135, engineBrake: 0.040, gateCol: 2, gateRow: 1, color: "#f472b6" },
+  };
+  let currentGear = "N";
+  let shifterGateX = 3.0;
+  let shifterGateY = 0.0;
+  let shifterVelX = 0.0;
+  let shifterVelY = 0.0;
   let shifterDragging = false;
   let shifterPointerId = null;
-  let shifterDragStartY = 0;
-  let shifterDragStartPos = 1.0;
-  let shifterMoved = false;
+
+  let koplingPressed = false;
+  let clutchEngage = 1.0;        // 0.0 = kopling diinjak penuh, 1.0 = kopling terhubung penuh
+  let engineRpm = 0.0;           // 0 (OFF), 750 (idle) .. 3200 (redline)
+  let clutchHintCooldown = 0.0;
+  let prevRemPressed = false;
+  let highSpeedBrakeAccum = 0.0;
+  let prevGasPressed = false;
+  let lastTurboBoost = 0.0;
 
   let gasPressed = false;
   let remPressed = false;
@@ -395,6 +466,9 @@
       this.startingGain = null;
       this.idleOsc = null;
       this.idleSubOsc = null;
+      this.engineFilter = null;
+      this.turboOsc = null;
+      this.turboGain = null;
       this.idleGain = null;
       this.bgmInterval = null;
       this.bgmStep = 0;
@@ -520,22 +594,168 @@
       osc.stop(now + 0.54);
     }
 
-    playGearShiftClick(vol = 0.24) {
+    playGearShiftClick(vol = 0.34, gearCode = "1") {
+      if (!settings.sfxEnabled) return;
+      this.ensureContext();
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+
+      // Tahap 1: Klik pelepasan tuas dari gate lama (t = 0)
+      const osc1 = this.ctx.createOscillator();
+      const g1 = this.ctx.createGain();
+      osc1.type = "triangle";
+      osc1.frequency.setValueAtTime(340, now);
+      osc1.frequency.exponentialRampToValueAtTime(125, now + 0.036);
+      g1.gain.setValueAtTime(0.001, now);
+      g1.gain.linearRampToValueAtTime(vol * 0.72, now + 0.006);
+      g1.gain.exponentialRampToValueAtTime(0.0008, now + 0.04);
+      osc1.connect(g1).connect(this.getOut());
+      osc1.start(now);
+      osc1.stop(now + 0.044);
+
+      // Tahap 2: Hentakan sinkromes masuk ke gate gigi baru (t = 0.046s)
+      const isRev = gearCode === "R";
+      const isNeutral = gearCode === "N";
+      const baseFreq = isRev ? 175 : isNeutral ? 225 : 205;
+      const endFreq = isRev ? 54 : isNeutral ? 88 : 66;
+
+      const osc2 = this.ctx.createOscillator();
+      const sub2 = this.ctx.createOscillator();
+      const g2 = this.ctx.createGain();
+      osc2.type = "sawtooth";
+      sub2.type = "sine";
+      osc2.frequency.setValueAtTime(baseFreq, now + 0.046);
+      osc2.frequency.exponentialRampToValueAtTime(endFreq, now + 0.115);
+      sub2.frequency.setValueAtTime(baseFreq * 0.55, now + 0.046);
+      sub2.frequency.exponentialRampToValueAtTime(endFreq * 0.5, now + 0.115);
+
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.setValueAtTime(780, now + 0.046);
+      lp.frequency.exponentialRampToValueAtTime(220, now + 0.115);
+
+      g2.gain.setValueAtTime(0.001, now + 0.046);
+      g2.gain.linearRampToValueAtTime(vol, now + 0.054);
+      g2.gain.exponentialRampToValueAtTime(0.0008, now + 0.125);
+
+      osc2.connect(lp);
+      sub2.connect(lp);
+      lp.connect(g2).connect(this.getOut());
+      osc2.start(now + 0.046);
+      sub2.start(now + 0.046);
+      osc2.stop(now + 0.13);
+      sub2.stop(now + 0.13);
+    }
+
+    playGearGrind(vol = 0.30) {
+      if (!settings.sfxEnabled) return;
+      this.ensureContext();
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const mod = this.ctx.createOscillator();
+      const modGain = this.ctx.createGain();
+      const gain = this.ctx.createGain();
+
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(145, now);
+      osc.frequency.linearRampToValueAtTime(98, now + 0.16);
+
+      mod.type = "square";
+      mod.frequency.setValueAtTime(42, now);
+      modGain.gain.setValueAtTime(55, now);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.17);
+
+      mod.connect(modGain).connect(osc.frequency);
+      osc.connect(gain).connect(this.getOut());
+      mod.start(now);
+      osc.start(now);
+      mod.stop(now + 0.175);
+      osc.stop(now + 0.175);
+    }
+
+    playClutchPedal(isPressing, vol = 0.085) {
       if (!settings.sfxEnabled) return;
       this.ensureContext();
       if (!this.ctx) return;
       const now = this.ctx.currentTime;
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(240, now);
-      osc.frequency.exponentialRampToValueAtTime(95, now + 0.045);
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(isPressing ? 115 : 82, now);
+      osc.frequency.exponentialRampToValueAtTime(isPressing ? 64 : 138, now + 0.055);
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(vol, now + 0.008);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.05);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.06);
       osc.connect(gain).connect(this.getOut());
       osc.start(now);
-      osc.stop(now + 0.055);
+      osc.stop(now + 0.065);
+    }
+
+    playAirBrakeRelease(intensity = 0.7) {
+      if (!settings.sfxEnabled) return;
+      this.ensureContext();
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const dur = 0.24 + intensity * 0.14;
+      const bufferSize = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+      const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.42));
+      }
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buffer;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.setValueAtTime(2250, now);
+      filter.frequency.exponentialRampToValueAtTime(1050, now + dur);
+      filter.Q.value = 1.5;
+
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.18 + intensity * 0.16, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+
+      noise.connect(filter).connect(gain).connect(this.getOut());
+      noise.start(now);
+      noise.stop(now + dur + 0.01);
+    }
+
+    playTurboBlowoff(boost = 0.6) {
+      if (!settings.sfxEnabled) return;
+      this.ensureContext();
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const dur = 0.22;
+      const bufferSize = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+      const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        const flutter = 0.72 + 0.28 * Math.sin((i / this.ctx.sampleRate) * Math.PI * 52);
+        data[i] = (Math.random() * 2 - 1) * flutter * Math.exp(-i / (bufferSize * 0.48));
+      }
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buffer;
+
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(2600, now);
+      bp.frequency.exponentialRampToValueAtTime(1150, now + dur);
+      bp.Q.value = 2.4;
+
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.11 + boost * 0.12, now + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+
+      noise.connect(bp).connect(gain).connect(this.getOut());
+      noise.start(now);
+      noise.stop(now + dur + 0.01);
     }
 
     playCarHorn(vol = 0.78) {
@@ -678,6 +898,9 @@
         if (this.idleGain && this.ctx) {
           this.idleGain.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.05);
         }
+        if (this.turboGain && this.ctx) {
+          this.turboGain.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.05);
+        }
         return;
       }
       if (!this.idleOsc) {
@@ -687,35 +910,64 @@
         const gain = this.ctx.createGain();
 
         osc.type = "sawtooth";
-        osc.frequency.value = 50;
+        osc.frequency.value = 46;
         subOsc.type = "triangle";
-        subOsc.frequency.value = 25;
+        subOsc.frequency.value = 23;
 
         filter.type = "lowpass";
-        filter.frequency.value = 240;
+        filter.frequency.value = 180;
+        filter.Q.value = 1.6;
         gain.gain.value = 0.0001;
 
         osc.connect(filter);
         subOsc.connect(filter);
         filter.connect(gain).connect(this.getOut());
 
+        // Layer Turbocharger Spool Whistle
+        const tOsc = this.ctx.createOscillator();
+        const tGain = this.ctx.createGain();
+        tOsc.type = "sine";
+        tOsc.frequency.value = 1150;
+        tGain.gain.value = 0.0001;
+        tOsc.connect(tGain).connect(this.getOut());
+
         osc.start();
         subOsc.start();
+        tOsc.start();
         this.idleOsc = osc;
         this.idleSubOsc = subOsc;
+        this.engineFilter = filter;
         this.idleGain = gain;
+        this.turboOsc = tOsc;
+        this.turboGain = tGain;
       }
-      const loadFactor = Math.min(
-        1,
-        Math.abs(speed) / MAX_SPEED_KMH + (N ? n * 0.40 : 0) + (gasPressed ? 0.28 : 0)
-      );
-      const targetFreq = 46 + loadFactor * 74;
-      const targetVol = 0.35 + loadFactor * 0.50;
-      this.idleOsc.frequency.setTargetAtTime(targetFreq, this.ctx.currentTime, 0.05);
+
+      const rpmRatio = Math.max(0, Math.min(1, (engineRpm - 750) / 2450));
+      const throttleBoost = gasPressed ? 1.0 : 0.0;
+      const clutchPresence = koplingPressed ? 0.14 : 0.0;
+      const loadFactor = Math.min(1, rpmRatio * 0.76 + throttleBoost * 0.24 + clutchPresence);
+
+      const targetFreq = 50 + rpmRatio * 90 + (gasPressed ? 6 : 0);
+      const targetCutoff = 285 + rpmRatio * 540 + throttleBoost * 310 + (koplingPressed ? 45 : 0);
+      const targetVol = 0.42 + loadFactor * 0.44;
+
+      this.idleOsc.frequency.setTargetAtTime(targetFreq, this.ctx.currentTime, 0.065);
       if (this.idleSubOsc) {
-        this.idleSubOsc.frequency.setTargetAtTime(targetFreq * 0.5, this.ctx.currentTime, 0.05);
+        this.idleSubOsc.frequency.setTargetAtTime(targetFreq * 0.5, this.ctx.currentTime, 0.065);
       }
-      this.idleGain.gain.setTargetAtTime(targetVol, this.ctx.currentTime, 0.05);
+      if (this.engineFilter) {
+        this.engineFilter.frequency.setTargetAtTime(targetCutoff, this.ctx.currentTime, 0.075);
+      }
+      this.idleGain.gain.setTargetAtTime(targetVol, this.ctx.currentTime, 0.075);
+
+      // Suara siulan turbocharger diesel saat akselerasi RPM menengah-tinggi
+      const turboSpool = Math.max(0, (rpmRatio - 0.22) * (gasPressed ? 1.0 : 0.32));
+      if (this.turboOsc && this.turboGain) {
+        const turboFreq = 1150 + rpmRatio * 2150;
+        const turboVol = Math.min(0.065, turboSpool * 0.068);
+        this.turboOsc.frequency.setTargetAtTime(turboFreq, this.ctx.currentTime, 0.06);
+        this.turboGain.gain.setTargetAtTime(Math.max(0.0001, turboVol), this.ctx.currentTime, 0.06);
+      }
     }
 
     setBgmEnabled(enabled) {
@@ -752,11 +1004,18 @@
   // =========================================================================
   // 4. REALISTIC 2D VECTOR ART RENDERERS (MOUNTAIN, VILLAGE, CITY & WHEELS)
   // =========================================================================
-  function createOffscreen(w, h, drawFn) {
+  const ASSET_DPR = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
+  function createOffscreen(w, h, drawFn, dprScale = ASSET_DPR) {
     const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    drawFn(c.getContext("2d"), w, h);
+    c.width = Math.max(1, Math.round(w * dprScale));
+    c.height = Math.max(1, Math.round(h * dprScale));
+    c._logicalW = w;
+    c._logicalH = h;
+    const g = c.getContext("2d");
+    g.scale(dprScale, dprScale);
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = "high";
+    drawFn(g, w, h);
     return c;
   }
 
@@ -1054,13 +1313,13 @@
     g.closePath();
   }
 
-  function drawVectorBus(g, engineOn, braking, lampsOn, isReversing = false) {
-    g.save();
-    g.globalAlpha = 1.0;
-    g.scale(BUS_SCALE, BUS_SCALE);
+  // Pre-render bodi statis BMS Trans ke offscreen HiDPI canvas agar livery tajam & 60 FPS ringan
+  const BUS_SPRITE_BOUNDS = { x: -425, y: -230, w: 855, h: 245 };
+  function buildBusChassisSprite(lampsOnState) {
+    return createOffscreen(BUS_SPRITE_BOUNDS.w, BUS_SPRITE_BOUNDS.h, (g) => {
+      g.translate(-BUS_SPRITE_BOUNDS.x, -BUS_SPRITE_BOUNDS.y);
+      const lampsOn = lampsOnState;
 
-    const lightsActive = engineOn && lampsOn;
-    const nightLightsActive = engineOn && lampsOn;
 
     // 1. Ruang roda datar gelap
     [-185, 215].forEach((ax) => {
@@ -1175,6 +1434,28 @@
     g.roundRect(405, -154, 13, 32, 5);
     g.fill();
 
+    });
+  }
+  const busChassisDaySprite = buildBusChassisSprite(false);
+  const busChassisNightSprite = buildBusChassisSprite(true);
+
+  function drawVectorBus(g, engineOn, braking, lampsOn, isReversing = false) {
+    g.save();
+    g.globalAlpha = 1.0;
+    g.scale(BUS_SCALE, BUS_SCALE);
+
+    const lightsActive = engineOn && lampsOn;
+    const nightLightsActive = engineOn && lampsOn;
+
+    const chassisSprite = lampsOn ? busChassisNightSprite : busChassisDaySprite;
+    g.drawImage(
+      chassisSprite,
+      BUS_SPRITE_BOUNDS.x,
+      BUS_SPRITE_BOUNDS.y,
+      BUS_SPRITE_BOUNDS.w,
+      BUS_SPRITE_BOUNDS.h
+    );
+
     // 7. Headlight & Realistic Volumetric Light Cone
     g.fillStyle = "#0f172a";
     g.beginPath();
@@ -1189,25 +1470,17 @@
     if (lightsActive) {
       g.save();
       g.globalCompositeOperation = "lighter";
-
-      const haloGrad = g.createRadialGradient(390, -49, 2, 390, -49, 26);
-      haloGrad.addColorStop(0, "rgba(255, 251, 235, 0.85)");
-      haloGrad.addColorStop(1, "rgba(255, 251, 235, 0)");
-      g.fillStyle = haloGrad;
-      g.beginPath();
-      g.arc(390, -49, 26, 0, Math.PI * 2);
-      g.fill();
+      drawCachedGlow(g, 390, -49, 26, 26, "bus_head_halo", [
+        [0, "rgba(255, 251, 235, 0.85)"],
+        [1, "rgba(255, 251, 235, 0)"],
+      ]);
 
       if (nightLightsActive) {
-        // Smooth radial glow pengganti sorot cone pada lampu utama bus
-        const smoothHeadGlow = g.createRadialGradient(392, -49, 2, 392, -49, 64);
-        smoothHeadGlow.addColorStop(0, "rgba(254, 249, 195, 0.55)");
-        smoothHeadGlow.addColorStop(0.45, "rgba(254, 249, 195, 0.20)");
-        smoothHeadGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
-        g.fillStyle = smoothHeadGlow;
-        g.beginPath();
-        g.arc(392, -49, 64, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(g, 392, -49, 64, 64, "bus_head_night", [
+          [0, "rgba(254, 249, 195, 0.55)"],
+          [0.45, "rgba(254, 249, 195, 0.20)"],
+          [1, "rgba(254, 249, 195, 0)"],
+        ]);
       }
       g.restore();
     }
@@ -1230,24 +1503,25 @@
       g.globalCompositeOperation = "lighter";
       if (braking || lightsActive) {
         const tailRadius = braking ? 36 : 18;
-        const tailGrad = g.createRadialGradient(-394, -60, 2, -394, -60, tailRadius);
-        tailGrad.addColorStop(0, braking ? "rgba(255, 42, 42, 0.72)" : "rgba(244, 63, 94, 0.35)");
-        tailGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
-        g.fillStyle = tailGrad;
-        g.beginPath();
-        g.arc(-394, -60, tailRadius, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(
+          g,
+          -394,
+          -60,
+          tailRadius,
+          tailRadius,
+          braking ? "tail_brake" : "tail_dim",
+          braking
+            ? [[0, "rgba(255, 42, 42, 0.72)"], [1, "rgba(244, 63, 94, 0)"]]
+            : [[0, "rgba(244, 63, 94, 0.35)"], [1, "rgba(244, 63, 94, 0)"]]
+        );
       }
 
       if (isReversing && engineOn) {
-        const revGlow = g.createRadialGradient(-395, -35, 1, -395, -35, 24);
-        revGlow.addColorStop(0, "rgba(255, 255, 255, 0.65)");
-        revGlow.addColorStop(0.5, "rgba(255, 255, 255, 0.22)");
-        revGlow.addColorStop(1, "rgba(255, 255, 255, 0)");
-        g.fillStyle = revGlow;
-        g.beginPath();
-        g.arc(-395, -35, 24, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(g, -395, -35, 24, 24, "bus_rev_glow", [
+          [0, "rgba(255, 255, 255, 0.65)"],
+          [0.5, "rgba(255, 255, 255, 0.22)"],
+          [1, "rgba(255, 255, 255, 0)"],
+        ]);
       }
       g.restore();
     }
@@ -1417,14 +1691,11 @@
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const npcBusGlow = g.createRadialGradient(391, -49, 2, 391, -49, 44);
-        npcBusGlow.addColorStop(0, "rgba(254, 249, 195, 0.72)");
-        npcBusGlow.addColorStop(0.45, "rgba(254, 249, 195, 0.24)");
-        npcBusGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
-        g.fillStyle = npcBusGlow;
-        g.beginPath();
-        g.arc(391, -49, 44, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(g, 391, -49, 44, 44, "npc_head_warm", [
+          [0, "rgba(254, 249, 195, 0.72)"],
+          [0.45, "rgba(254, 249, 195, 0.24)"],
+          [1, "rgba(254, 249, 195, 0)"],
+        ]);
         g.restore();
       }
 
@@ -1436,13 +1707,18 @@
       if (car.braking || lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const tGrad = g.createRadialGradient(-395, -59, 2, -395, -59, car.braking ? 28 : 16);
-        tGrad.addColorStop(0, car.braking ? "rgba(255, 42, 42, 0.65)" : "rgba(244, 63, 94, 0.32)");
-        tGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
-        g.fillStyle = tGrad;
-        g.beginPath();
-        g.arc(-395, -59, car.braking ? 28 : 16, 0, Math.PI * 2);
-        g.fill();
+        const r = car.braking ? 28 : 16;
+        drawCachedGlow(
+          g,
+          -395,
+          -59,
+          r,
+          r,
+          car.braking ? "npc_tail_brake" : "npc_tail_dim",
+          car.braking
+            ? [[0, "rgba(255, 42, 42, 0.68)"], [1, "rgba(244, 63, 94, 0)"]]
+            : [[0, "rgba(244, 63, 94, 0.34)"], [1, "rgba(244, 63, 94, 0)"]]
+        );
         g.restore();
       }
 
@@ -1474,14 +1750,11 @@
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const mGlow = g.createRadialGradient(13, -10, 1, 13, -10, 13);
-        mGlow.addColorStop(0, "rgba(254, 249, 195, 0.75)");
-        mGlow.addColorStop(0.5, "rgba(254, 249, 195, 0.25)");
-        mGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
-        g.fillStyle = mGlow;
-        g.beginPath();
-        g.arc(13, -10, 13, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(g, 13, -10, 13, 13, "npc_head_warm", [
+          [0, "rgba(254, 249, 195, 0.72)"],
+          [0.45, "rgba(254, 249, 195, 0.24)"],
+          [1, "rgba(254, 249, 195, 0)"],
+        ]);
         g.restore();
       }
 
@@ -1546,14 +1819,11 @@
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const tGlow = g.createRadialGradient(hx - 1, -12, 1, hx - 1, -12, 18);
-        tGlow.addColorStop(0, "rgba(254, 249, 195, 0.75)");
-        tGlow.addColorStop(0.5, "rgba(254, 249, 195, 0.25)");
-        tGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
-        g.fillStyle = tGlow;
-        g.beginPath();
-        g.arc(hx - 1, -12, 18, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(g, hx - 1, -12, 18, 18, "npc_head_warm", [
+          [0, "rgba(254, 249, 195, 0.72)"],
+          [0.45, "rgba(254, 249, 195, 0.24)"],
+          [1, "rgba(254, 249, 195, 0)"],
+        ]);
         g.restore();
       }
 
@@ -1566,13 +1836,18 @@
       if (car.braking || lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const rGrad = g.createRadialGradient(tx, -13, 1, tx, -13, car.braking ? 16 : 10);
-        rGrad.addColorStop(0, car.braking ? "rgba(255, 42, 42, 0.70)" : "rgba(244, 63, 94, 0.35)");
-        rGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
-        g.fillStyle = rGrad;
-        g.beginPath();
-        g.arc(tx, -13, car.braking ? 16 : 10, 0, Math.PI * 2);
-        g.fill();
+        const r = car.braking ? 16 : 10;
+        drawCachedGlow(
+          g,
+          tx,
+          -13,
+          r,
+          r,
+          car.braking ? "npc_tail_brake" : "npc_tail_dim",
+          car.braking
+            ? [[0, "rgba(255, 42, 42, 0.68)"], [1, "rgba(244, 63, 94, 0)"]]
+            : [[0, "rgba(244, 63, 94, 0.34)"], [1, "rgba(244, 63, 94, 0)"]]
+        );
         g.restore();
       }
 
@@ -1671,14 +1946,11 @@
       if (lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const cGlow = g.createRadialGradient(hx, -11.5, 1, hx, -11.5, 14);
-        cGlow.addColorStop(0, "rgba(254, 249, 195, 0.75)");
-        cGlow.addColorStop(0.5, "rgba(254, 249, 195, 0.24)");
-        cGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
-        g.fillStyle = cGlow;
-        g.beginPath();
-        g.arc(hx, -11.5, 14, 0, Math.PI * 2);
-        g.fill();
+        drawCachedGlow(g, hx, -11.5, 14, 14, "npc_head_warm", [
+          [0, "rgba(254, 249, 195, 0.72)"],
+          [0.45, "rgba(254, 249, 195, 0.24)"],
+          [1, "rgba(254, 249, 195, 0)"],
+        ]);
         g.restore();
       }
 
@@ -1691,13 +1963,18 @@
       if (car.braking || lampsOn) {
         g.save();
         g.globalCompositeOperation = "lighter";
-        const crGrad = g.createRadialGradient(tx, -12, 1, tx, -12, car.braking ? 13 : 8);
-        crGrad.addColorStop(0, car.braking ? "rgba(255, 42, 42, 0.68)" : "rgba(244, 63, 94, 0.34)");
-        crGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
-        g.fillStyle = crGrad;
-        g.beginPath();
-        g.arc(tx, -12, car.braking ? 13 : 8, 0, Math.PI * 2);
-        g.fill();
+        const r = car.braking ? 13 : 8;
+        drawCachedGlow(
+          g,
+          tx,
+          -12,
+          r,
+          r,
+          car.braking ? "npc_tail_brake" : "npc_tail_dim",
+          car.braking
+            ? [[0, "rgba(255, 42, 42, 0.68)"], [1, "rgba(244, 63, 94, 0)"]]
+            : [[0, "rgba(244, 63, 94, 0.34)"], [1, "rgba(244, 63, 94, 0)"]]
+        );
         g.restore();
       }
 
@@ -1922,13 +2199,10 @@
     if (lampsOn) {
       ctx.save();
       ctx.globalCompositeOperation = "lighter";
-      const gGlow = ctx.createRadialGradient(0, -35, 10, 0, -35, 145);
-      gGlow.addColorStop(0, "rgba(254, 249, 195, 0.28)");
-      gGlow.addColorStop(1, "rgba(254, 249, 195, 0)");
-      ctx.fillStyle = gGlow;
-      ctx.beginPath();
-      ctx.arc(0, -35, 145, 0, Math.PI * 2);
-      ctx.fill();
+      drawCachedGlow(ctx, 0, -35, 145, 145, "garage_glow", [
+        [0, "rgba(254, 249, 195, 0.28)"],
+        [1, "rgba(254, 249, 195, 0)"],
+      ]);
       ctx.restore();
     }
 
@@ -2070,6 +2344,208 @@
     return false;
   }
 
+  // =========================================================================
+  // 6B-2. STASIUN PENGISIAN BAHAN BAKAR UMUM (SPBU) & MEKANISME ISI BBM
+  // =========================================================================
+  const SPBU_INTERVAL = 16500;
+  const FIRST_SPBU_X = START_X + 3400;
+
+  function getGasStationAtSlot(slotIdx) {
+    if (slotIdx < 0) return null;
+    const x = FIRST_SPBU_X + slotIdx * SPBU_INTERVAL;
+    if (isNearAnyBusStop(x, 460)) return null;
+    const modTl = (((x - FIRST_TRAFFIC_LIGHT_X) % TRAFFIC_LIGHT_INTERVAL) + TRAFFIC_LIGHT_INTERVAL) % TRAFFIC_LIGHT_INTERVAL;
+    if (modTl < 320 || modTl > TRAFFIC_LIGHT_INTERVAL - 320) return null;
+    return {
+      id: slotIdx,
+      x,
+      name: `SPBU BMS ${slotIdx + 1}`,
+    };
+  }
+
+  function isNearAnyGasStation(wx, minGap = 250) {
+    const approxSlot = Math.round((wx - FIRST_SPBU_X) / SPBU_INTERVAL);
+    for (let s = approxSlot - 1; s <= approxSlot + 1; s++) {
+      const spbu = getGasStationAtSlot(s);
+      if (spbu && Math.abs(spbu.x - wx) < minGap) return true;
+    }
+    return false;
+  }
+
+  function getNearestUpcomingSpbu(wx) {
+    const startSlot = Math.max(0, Math.floor((wx - 200 - FIRST_SPBU_X) / SPBU_INTERVAL));
+    for (let s = startSlot; s <= startSlot + 4; s++) {
+      const spbu = getGasStationAtSlot(s);
+      if (spbu && spbu.x >= wx - 135) return spbu;
+    }
+    return null;
+  }
+
+  function drawGasStations(camX, viewW, lampsOn) {
+    const firstSlot = Math.max(0, Math.floor((camX - 360 - FIRST_SPBU_X) / SPBU_INTERVAL));
+    const lastSlot = Math.ceil((camX + viewW + 360 - FIRST_SPBU_X) / SPBU_INTERVAL);
+
+    for (let slot = firstSlot; slot <= lastSlot; slot++) {
+      const spbu = getGasStationAtSlot(slot);
+      if (!spbu) continue;
+
+      // Marka area pengisian BBM di tepi lajur kiri
+      const bayRoad = getRoadAtX(spbu.x, -53);
+      ctx.save();
+      ctx.translate(spbu.x, bayRoad.y);
+      ctx.rotate(bayRoad.angle);
+
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([12, 8]);
+      ctx.strokeRect(-86, -8, 172, 20);
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = "rgba(56, 189, 248, 0.36)";
+      ctx.font = "600 8.5px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("AREA PENGISIAN BBM • SPBU", 0, 2);
+      ctx.restore();
+
+      // Bangunan & Kanopi SPBU di bahu jalan
+      const stRoad = getRoadAtX(spbu.x, -72);
+      ctx.save();
+      ctx.translate(spbu.x, stRoad.y);
+      ctx.rotate(stRoad.angle * 0.35);
+
+      // Lantai beton pulau pompa
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillRect(-92, -6, 184, 6);
+
+      // Pilar penyangga kanopi
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(-62, -62, 6, 56);
+      ctx.fillRect(56, -62, 6, 56);
+
+      // Dispenser pompa BBM (kiri & kanan)
+      [-28, 28].forEach((px) => {
+        ctx.fillStyle = "#dc2626";
+        ctx.beginPath();
+        ctx.roundRect(px - 9, -28, 18, 22, 3);
+        ctx.fill();
+
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(px - 6, -24, 12, 7);
+        ctx.fillStyle = "#34d399";
+        ctx.fillRect(px - 4.5, -22.5, 9, 4);
+
+        // Selang pompa
+        ctx.strokeStyle = "#1e293b";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(px + 9, -18);
+        ctx.quadraticCurveTo(px + 14, -12, px + 9, -8);
+        ctx.stroke();
+      });
+
+      // Kanopi atap SPBU merah-putih-biru modern
+      ctx.fillStyle = "#dc2626";
+      ctx.beginPath();
+      ctx.roundRect(-86, -74, 172, 13, [6, 6, 2, 2]);
+      ctx.fill();
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(-82, -64, 164, 3);
+      ctx.fillStyle = "#0284c7";
+      ctx.fillRect(-82, -61, 164, 2.5);
+
+      // Papan nama SPBU
+      ctx.fillStyle = "#0f172a";
+      ctx.beginPath();
+      ctx.roundRect(-48, -82, 96, 11, 3);
+      ctx.fill();
+      ctx.fillStyle = "#facc15";
+      ctx.font = "700 6.5px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("SPBU • SOLAR", 0, -76.5);
+
+      // Totem rambu SPBU di sisi kanan
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(98, -68, 4, 62);
+      ctx.fillStyle = "#dc2626";
+      ctx.beginPath();
+      ctx.roundRect(88, -72, 24, 32, 4);
+      ctx.fill();
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(91, -66, 18, 20);
+      ctx.fillStyle = "#38bdf8";
+      ctx.font = "700 5.5px system-ui, sans-serif";
+      ctx.fillText("BBM", 100, -59);
+      ctx.fillStyle = "#34d399";
+      ctx.fillText("1.5K", 100, -51);
+
+      ctx.restore();
+    }
+  }
+
+  function updateGasStationRefueling(dt) {
+    isRefueling = false;
+    const spbu = getNearestUpcomingSpbu(bus.x);
+    if (!spbu) return;
+
+    const dist = Math.abs(bus.x - spbu.x);
+    if (dist < 135 && Math.abs(speed) < 2.2) {
+      if (!ss) {
+        if (spbuHintCooldown <= 0) {
+          spbuHintCooldown = 4.2;
+          showToast(
+            `⛽ ${spbu.name}: Matikan mesin (tombol Power / [E]) untuk mulai isi BBM!`,
+            3.2,
+            "rgba(15, 23, 42, 0.88)"
+          );
+        }
+        return;
+      }
+
+      if (fuel >= MAX_FUEL - 0.15) {
+        fuel = MAX_FUEL;
+        if (spbuHintCooldown <= 0) {
+          spbuHintCooldown = 4.5;
+          showToast(`⛽ Tangki BBM sudah penuh (100%)!`, 2.6, "rgba(16, 185, 129, 0.92)");
+        }
+        return;
+      }
+
+      if (money < 150) {
+        if (spbuHintCooldown <= 0) {
+          spbuHintCooldown = 4.5;
+          showToast(`💸 Saldo tidak cukup untuk mengisi BBM!`, 2.8, "rgba(220, 38, 38, 0.94)");
+        }
+        return;
+      }
+
+      isRefueling = true;
+      const desiredDelta = Math.min(MAX_FUEL - fuel, 18.0 * dt);
+      const maxAffordableDelta = money / FUEL_PRICE_PER_PERCENT;
+      const actualDelta = Math.max(0, Math.min(desiredDelta, maxAffordableDelta));
+
+      if (actualDelta > 0) {
+        fuel = Math.min(MAX_FUEL, fuel + actualDelta);
+        money = Math.max(0, money - actualDelta * FUEL_PRICE_PER_PERCENT);
+      }
+
+      if (fuel >= MAX_FUEL - 0.1 || money < 150) {
+        if (fuel >= MAX_FUEL - 0.1) fuel = MAX_FUEL;
+        isRefueling = false;
+        spbuHintCooldown = 4.5;
+        sfx.playBoardingBell();
+        saveGameToSlot("auto", true);
+        showToast(
+          `⛽ Pengisian selesai! BBM ${Math.round(fuel)}% • Sisa saldo ${formatRupiah(money)}`,
+          3.4,
+          "rgba(16, 185, 129, 0.94)"
+        );
+      }
+    }
+  }
+
   function getTrafficLightAtSlot(slotIdx) {
     if (slotIdx < 0) return null;
     const x = FIRST_TRAFFIC_LIGHT_X + slotIdx * TRAFFIC_LIGHT_INTERVAL;
@@ -2165,13 +2641,11 @@
         if (l.active) {
           ctx.save();
           ctx.globalCompositeOperation = "lighter";
-          const tlGlow = ctx.createRadialGradient(22, l.y, 1, 22, l.y, lampsOn ? 18 : 12);
-          tlGlow.addColorStop(0, l.glow);
-          tlGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
-          ctx.fillStyle = tlGlow;
-          ctx.beginPath();
-          ctx.arc(22, l.y, lampsOn ? 18 : 12, 0, Math.PI * 2);
-          ctx.fill();
+          const r = lampsOn ? 18 : 12;
+          drawCachedGlow(ctx, 22, l.y, r, r, `tl_glow_${l.onCol}`, [
+            [0, l.glow],
+            [1, "rgba(0, 0, 0, 0)"],
+          ]);
           ctx.restore();
         }
       });
@@ -2189,6 +2663,7 @@
   function getStreetlightWorldInfo(slot) {
     const poleX = slot * STREETLIGHT_SPACING + STREETLIGHT_OFFSET_X;
     if (isNearAnyBusStop(poleX, 185)) return null;
+    if (isNearAnyGasStation(poleX, 210)) return null;
     const modTl = (((poleX - FIRST_TRAFFIC_LIGHT_X) % TRAFFIC_LIGHT_INTERVAL) + TRAFFIC_LIGHT_INTERVAL) % TRAFFIC_LIGHT_INTERVAL;
     if (modTl < 130 || modTl > TRAFFIC_LIGHT_INTERVAL - 130) return null;
 
@@ -2339,6 +2814,7 @@
     for (let slot = firstSlot; slot <= lastSlot; slot++) {
       const px = slot * propSpacing + 90;
       if (isNearAnyBusStop(px, 240)) continue;
+      if (isNearAnyGasStation(px, 260)) continue;
 
       const { zoneA, zoneB, t } = getZoneBlend(px);
       const rMix = hashSeed(slot * 7 + 9);
@@ -2621,71 +3097,63 @@
   }
 
   function drawUnlimitedRoad(camX, viewW, viewH, lampsOn) {
-    const step = 80;
+    const step = 104;
     const startX = Math.floor((camX - 240) / step) * step;
     const endX = Math.ceil((camX + viewW + 240) / step) * step;
     const deepBottomOffset = viewH + 900;
 
-    for (let x = startX; x < endX; x += step) {
-      const x2 = x + step;
-      const y1 = getTerrainY(x);
-      const y2 = getTerrainY(x2);
-      const biome = getBiomeColors(x + step * 0.5);
-
-      ctx.fillStyle = biome.shoulderTop;
-      ctx.beginPath();
-      ctx.moveTo(x, y1 - 92);
-      ctx.lineTo(x2 + 0.6, y2 - 92);
-      ctx.lineTo(x2 + 0.6, y2 - 63);
-      ctx.lineTo(x, y1 - 63);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = "#f8fafc";
-      ctx.beginPath();
-      ctx.moveTo(x, y1 - 65);
-      ctx.lineTo(x2 + 0.6, y2 - 65);
-      ctx.lineTo(x2 + 0.6, y2 - 60);
-      ctx.lineTo(x, y1 - 60);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = weatherRainIntensity > 0.4 ? "#334155" : "#475569";
-      ctx.beginPath();
-      ctx.moveTo(x, y1 - 61);
-      ctx.lineTo(x2 + 0.6, y2 - 61);
-      ctx.lineTo(x2 + 0.6, y2 + 39);
-      ctx.lineTo(x, y1 + 39);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = "#334155";
-      ctx.beginPath();
-      ctx.moveTo(x, y1 + 38);
-      ctx.lineTo(x2 + 0.6, y2 + 38);
-      ctx.lineTo(x2 + 0.6, y2 + 47);
-      ctx.lineTo(x, y1 + 47);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = "#e2e8f0";
-      ctx.beginPath();
-      ctx.moveTo(x, y1 + 47);
-      ctx.lineTo(x2 + 0.6, y2 + 47);
-      ctx.lineTo(x2 + 0.6, y2 + 51);
-      ctx.lineTo(x, y1 + 51);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = biome.shoulderBody;
-      ctx.beginPath();
-      ctx.moveTo(x, y1 + 50);
-      ctx.lineTo(x2 + 0.6, y2 + 50);
-      ctx.lineTo(x2 + 0.6, y2 + deepBottomOffset);
-      ctx.lineTo(x, y1 + deepBottomOffset);
-      ctx.closePath();
-      ctx.fill();
+    const xs = [];
+    const ys = [];
+    for (let x = startX; x <= endX; x += step) {
+      xs.push(x);
+      ys.push(getTerrainY(x));
     }
+    const segCount = xs.length - 1;
+
+    // Batch segmen bahu jalan berdasarkan warna biome yang sama untuk memangkas puluhan draw call per frame
+    const drawBatchedShoulderStrip = (colorKey, topOff, botOff) => {
+      let runStart = 0;
+      while (runStart < segCount) {
+        const runColor = getBiomeColors(xs[runStart] + step * 0.5)[colorKey];
+        let runEnd = runStart + 1;
+        while (runEnd < segCount && getBiomeColors(xs[runEnd] + step * 0.5)[colorKey] === runColor) {
+          runEnd++;
+        }
+        ctx.fillStyle = runColor;
+        ctx.beginPath();
+        ctx.moveTo(xs[runStart], ys[runStart] + topOff);
+        for (let k = runStart + 1; k <= runEnd; k++) {
+          ctx.lineTo(xs[k] + 0.6, ys[k] + topOff);
+        }
+        for (let k = runEnd; k >= runStart; k--) {
+          ctx.lineTo(xs[k] + (k === runEnd ? 0.6 : 0), ys[k] + botOff);
+        }
+        ctx.closePath();
+        ctx.fill();
+        runStart = runEnd;
+      }
+    };
+    drawBatchedShoulderStrip("shoulderTop", -92, -63);
+    drawBatchedShoulderStrip("shoulderBody", 50, deepBottomOffset);
+
+    const fillBand = (color, topOff, botOff) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(xs[0], ys[0] + topOff);
+      for (let i = 1; i <= segCount; i++) {
+        ctx.lineTo(xs[i] + 0.6, ys[i] + topOff);
+      }
+      for (let i = segCount; i >= 0; i--) {
+        ctx.lineTo(xs[i] + (i === segCount ? 0.6 : 0), ys[i] + botOff);
+      }
+      ctx.closePath();
+      ctx.fill();
+    };
+
+    fillBand("#f8fafc", -65, -60);
+    fillBand(weatherRainIntensity > 0.4 ? "#334155" : "#475569", -61, 39);
+    fillBand("#334155", 38, 47);
+    fillBand("#e2e8f0", 47, 51);
 
     ctx.strokeStyle = "#cbd5e1";
     ctx.lineWidth = 3.5;
@@ -2716,9 +3184,7 @@
       ctx.save();
       ctx.translate(dx + dashLen * 0.5, midInfo.y);
       ctx.rotate(midInfo.angle);
-      ctx.beginPath();
-      ctx.roundRect(-dashLen * 0.5, -2.5, dashLen, 5, 2.5);
-      ctx.fill();
+      ctx.fillRect(-dashLen * 0.5, -2.5, dashLen, 5);
       ctx.restore();
     }
 
@@ -2750,6 +3216,7 @@
     drawRoadsideSceneryProps(camX, viewW, lampsOn);
     drawPekuncenGarage(camX, viewW, lampsOn);
     drawSidewalkPedestrians(camX, viewW);
+    drawGasStations(camX, viewW, lampsOn);
     drawBusStopsAndPassengers(camX, viewW, lampsOn);
   }
 
@@ -2884,12 +3351,16 @@
   }
 
   function updateNpcTraffic(dt = 1 / 60, stepScale = 1.0) {
-    const safeW = viewW || 800;
-    const activeRadius = Math.max(1600, safeW * 1.85);
+    const safeW = (viewW || 800) / CAMERA_ZOOM;
+    const activeRadius = Math.max(1900, safeW * 1.85);
     const maxPerDir = getMaxCarsPerDirection();
 
-    const leftCount = npcCars.filter((c) => c.dir === 1).length;
-    const rightCount = npcCars.filter((c) => c.dir === -1).length;
+    let leftCount = 0;
+    let rightCount = 0;
+    for (let k = 0; k < npcCars.length; k++) {
+      if (npcCars[k].dir === 1) leftCount++;
+      else rightCount++;
+    }
     const spawnProb = 1 - Math.pow(1 - 0.06, stepScale);
     if (leftCount < maxPerDir && Math.random() < spawnProb) spawnNpcCar(1);
     if (rightCount < maxPerDir && Math.random() < spawnProb) spawnNpcCar(-1);
@@ -3038,6 +3509,7 @@
         savedAt: `${dateStr} ${timeStr}`,
         busX: bus.x,
         money,
+        fuel,
         passengers,
         ticketsCount,
         simTime,
@@ -3068,13 +3540,27 @@
     doorHintCooldown = 0.0;
     gasPressed = false;
     remPressed = false;
-    shifterTargetSlot = 1;
-    shifterPos = 1.0;
-    shifterVel = 0.0;
+    koplingPressed = false;
+    clutchEngage = 1.0;
+    engineRpm = 0.0;
+    clutchHintCooldown = 0.0;
+    prevRemPressed = false;
+    highSpeedBrakeAccum = 0.0;
+    prevGasPressed = false;
+    lastTurboBoost = 0.0;
+    currentGear = "N";
+    shifterGateX = GEAR_SPECS["N"].gateCol;
+    shifterGateY = GEAR_SPECS["N"].gateRow;
+    shifterVelX = 0.0;
+    shifterVelY = 0.0;
     N = true;
     R_D = false;
 
     money = 150000;
+    fuel = 88.0;
+    isRefueling = false;
+    fuelWarningCooldown = 0.0;
+    spbuHintCooldown = 0.0;
     passengers = 0;
     ticketsCount = 0;
     simTime = 0;
@@ -3116,14 +3602,28 @@
     doorHintCooldown = 0.0;
     gasPressed = false;
     remPressed = false;
-    shifterTargetSlot = 1;
-    shifterPos = 1.0;
-    shifterVel = 0.0;
+    koplingPressed = false;
+    clutchEngage = 1.0;
+    engineRpm = 0.0;
+    clutchHintCooldown = 0.0;
+    prevRemPressed = false;
+    highSpeedBrakeAccum = 0.0;
+    prevGasPressed = false;
+    lastTurboBoost = 0.0;
+    currentGear = "N";
+    shifterGateX = GEAR_SPECS["N"].gateCol;
+    shifterGateY = GEAR_SPECS["N"].gateRow;
+    shifterVelX = 0.0;
+    shifterVelY = 0.0;
     N = true;
     R_D = false;
 
     bus.x = typeof data.busX === "number" ? data.busX : START_X;
     money = typeof data.money === "number" ? data.money : 150000;
+    fuel = typeof data.fuel === "number" ? Math.max(0, Math.min(MAX_FUEL, data.fuel)) : 88.0;
+    isRefueling = false;
+    fuelWarningCooldown = 0.0;
+    spbuHintCooldown = 0.0;
     passengers = typeof data.passengers === "number" ? data.passengers : 0;
     ticketsCount = typeof data.ticketsCount === "number" ? data.ticketsCount : 0;
     simTime = typeof data.simTime === "number" ? data.simTime : 0;
@@ -3164,39 +3664,81 @@
   }
 
   // =========================================================================
-  // 9. CONTROLS & PHYSICS-BASED GEARBOX SHIFTER LOGIC (D - N - R)
+  // 9. CONTROLS & 6-SPEED MANUAL GEARBOX + CLUTCH LOGIC (R - N - 1..6)
   // =========================================================================
-  function setGearSlot(slot) {
-    const clamped = Math.max(0, Math.min(2, Math.round(slot)));
-    if (shifterTargetSlot !== clamped) {
-      shifterTargetSlot = clamped;
-      sfx.playGearShiftClick();
+  function applyGearState(gearCode, silent = false) {
+    const valid = GEAR_SPECS[gearCode] ? gearCode : "N";
+    if (currentGear !== valid && !silent) {
+      sfx.playGearShiftClick(0.36, valid);
+      if (lastTurboBoost > 0.34 && valid !== "N" && valid !== "R") {
+        sfx.playTurboBlowoff(lastTurboBoost);
+        lastTurboBoost = 0;
+      }
     }
-    if (clamped === 0) {
-      N = false;
-      R_D = true;
-    } else if (clamped === 1) {
+    currentGear = valid;
+    if (valid === "N") {
       N = true;
+      R_D = false;
+    } else if (valid === "R") {
+      N = false;
       R_D = false;
     } else {
       N = false;
-      R_D = false;
+      R_D = true;
     }
+  }
+
+  function setGear(gearCode, force = false) {
+    const valid = GEAR_SPECS[gearCode] ? gearCode : "N";
+    if (valid === currentGear) return true;
+
+    // Saat mesin menyala, masuk ke gigi 1-6 atau R wajib menginjak pedal KOPLING
+    if (!force && !ss && valid !== "N" && !koplingPressed) {
+      sfx.playGearGrind();
+      if (clutchHintCooldown <= 0) {
+        clutchHintCooldown = 2.4;
+        showToast("🦶 Injak pedal KOPLING dulu untuk oper gigi!", 2.2, "rgba(217, 119, 6, 0.94)");
+      }
+      return false;
+    }
+
+    // Proteksi gigi mundur (R) saat bus masih melaju cepat ke depan
+    if (!force && valid === "R" && speed > 6.0) {
+      sfx.playGearGrind();
+      showToast("⚠️ Hentikan bus dulu sebelum masuk gigi Mundur (R)!", 2.4, "rgba(220, 38, 38, 0.94)");
+      return false;
+    }
+
+    applyGearState(valid, false);
+    return true;
+  }
+
+  function shiftGearStep(delta) {
+    const idx = GEAR_ORDER.indexOf(currentGear);
+    const nextIdx = Math.max(0, Math.min(GEAR_ORDER.length - 1, idx + delta));
+    setGear(GEAR_ORDER[nextIdx], false);
   }
 
   function toggleEngineSS() {
     sfx.ensureContext();
     clearTimeout(startTimer);
     if (ss) {
+      if (fuel <= 0.1) {
+        sfx.playEngineStart(0.45);
+        showToast("⛽ Tangki BBM kosong! Isi bahan bakar di SPBU dulu.", 3.2, "rgba(220, 38, 38, 0.94)");
+        return;
+      }
       ss = false;
+      engineRpm = 750;
       sfx.playEngineStart(0.85);
       sfx.startEngineStartingLoop(0.65);
       startTimer = setTimeout(() => {
         sfx.stopEngineStartingLoop();
-        setGearSlot(1);
+        applyGearState("N", true);
       }, 250);
     } else {
       ss = true;
+      engineRpm = 0;
       sfx.stopEngineStartingLoop();
       sfx.playEngineStop(0.80);
     }
@@ -3249,6 +3791,7 @@
     } else if (btnId === "pause_open") {
       gasPressed = false;
       remPressed = false;
+      koplingPressed = false;
       horn = false;
       sfx.stopCarHorn();
       gameState = "PAUSED";
@@ -3262,6 +3805,7 @@
       saveGameToSlot("auto", true);
       gasPressed = false;
       remPressed = false;
+      koplingPressed = false;
       horn = false;
       sfx.stopCarHorn();
       activeModal = null;
@@ -3318,20 +3862,27 @@
     if (gameState !== "PLAYING" || activeModal !== null) {
       gasPressed = false;
       remPressed = false;
+      koplingPressed = false;
       if (horn) setHornUp();
       return;
     }
     let gasHeld = false;
     let remHeld = false;
+    let koplingHeld = false;
     let hornHeld = false;
     for (const [pid, pt] of activePointers.entries()) {
       if (pid === shifterPointerId) continue;
       if (pointInRect(pt.x, pt.y, hitboxes.gas)) gasHeld = true;
       if (pointInRect(pt.x, pt.y, hitboxes.rem)) remHeld = true;
+      if (pointInRect(pt.x, pt.y, hitboxes.kopling)) koplingHeld = true;
       if (pointInRect(pt.x, pt.y, hitboxes.horn)) hornHeld = true;
+    }
+    if (koplingHeld !== koplingPressed) {
+      sfx.playClutchPedal(koplingHeld);
     }
     gasPressed = gasHeld;
     remPressed = remHeld;
+    koplingPressed = koplingHeld;
     if (hornHeld && !horn) setHornDown();
     else if (!hornHeld && horn) setHornUp();
   }
@@ -3382,9 +3933,7 @@
     } else if (pointInRect(pt.x, pt.y, hitboxes.shifter)) {
       shifterPointerId = e.pointerId;
       shifterDragging = true;
-      shifterDragStartY = pt.y;
-      shifterDragStartPos = shifterPos;
-      shifterMoved = false;
+      selectGearFromShifterPoint(pt.x, pt.y, hitboxes.shifter);
     }
     updateHoldControlsFromPointers();
   });
@@ -3419,25 +3968,7 @@
     activePointers.set(e.pointerId, { x: pt.x, y: pt.y });
 
     if (e.pointerId === shifterPointerId && shifterDragging && hitboxes.shifter) {
-      const dy = pt.y - shifterDragStartY;
-      if (Math.abs(dy) > 5) shifterMoved = true;
-
-      const trackTravel = Math.max(26, hitboxes.shifter.h - 32);
-      const rawPos = shifterDragStartPos + (dy / trackTravel) * 2.0;
-      const clampedRaw = Math.max(0, Math.min(2, rawPos));
-
-      const nearestSlot = Math.round(clampedRaw);
-      const distToNotch = clampedRaw - nearestSlot;
-      shifterPos = Math.max(0, Math.min(2, clampedRaw - distToNotch * 0.22));
-      shifterVel = 0;
-
-      if (shifterPos < 0.42 && shifterTargetSlot !== 0) {
-        setGearSlot(0);
-      } else if (shifterPos > 0.58 && shifterPos < 1.42 && shifterTargetSlot !== 1) {
-        setGearSlot(1);
-      } else if (shifterPos > 1.58 && shifterTargetSlot !== 2) {
-        setGearSlot(2);
-      }
+      selectGearFromShifterPoint(pt.x, pt.y, hitboxes.shifter);
       return;
     }
 
@@ -3451,19 +3982,7 @@
       }
     } catch (_) {}
 
-    const pt = getPointerPos(e);
     if (e.pointerId === shifterPointerId) {
-      if (hitboxes.shifter) {
-        if (!shifterMoved) {
-          const relY = pt.y - hitboxes.shifter.y;
-          const third = hitboxes.shifter.h / 3;
-          const tappedSlot = relY < third ? 0 : relY < third * 2 ? 1 : 2;
-          setGearSlot(tappedSlot);
-        } else {
-          const snappedSlot = Math.round(Math.max(0, Math.min(2, shifterPos)));
-          setGearSlot(snappedSlot);
-        }
-      }
       shifterPointerId = null;
       shifterDragging = false;
     }
@@ -3491,17 +4010,31 @@
 
     if (e.code === "ArrowRight" || e.code === "KeyD") gasPressed = true;
     if (e.code === "ArrowLeft" || e.code === "KeyA") remPressed = true;
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight" || e.code === "KeyC") {
+      if (!koplingPressed) sfx.playClutchPedal(true);
+      koplingPressed = true;
+    }
     if (e.code === "Space") setHornDown();
     if (e.code === "KeyE") toggleEngineSS();
-    if (e.code === "KeyN") setGearSlot(1);
-    if (e.code === "ArrowUp") setGearSlot(shifterTargetSlot - 1);
-    if (e.code === "ArrowDown") setGearSlot(shifterTargetSlot + 1);
-    if (e.code === "KeyG") setGearSlot((shifterTargetSlot + 1) % 3);
+    if (e.code === "KeyN") setGear("N", false);
+    if (e.code === "KeyR") setGear("R", false);
+    if (e.code === "Digit1" || e.code === "Numpad1") setGear("1", false);
+    if (e.code === "Digit2" || e.code === "Numpad2") setGear("2", false);
+    if (e.code === "Digit3" || e.code === "Numpad3") setGear("3", false);
+    if (e.code === "Digit4" || e.code === "Numpad4") setGear("4", false);
+    if (e.code === "Digit5" || e.code === "Numpad5") setGear("5", false);
+    if (e.code === "Digit6" || e.code === "Numpad6") setGear("6", false);
+    if (e.code === "ArrowUp" || e.code === "KeyG") shiftGearStep(1);
+    if (e.code === "ArrowDown") shiftGearStep(-1);
     if (e.code === "KeyO" || e.code === "KeyP") toggleDoor();
   });
   window.addEventListener("keyup", (e) => {
     if (e.code === "ArrowRight" || e.code === "KeyD") gasPressed = false;
     if (e.code === "ArrowLeft" || e.code === "KeyA") remPressed = false;
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight" || e.code === "KeyC") {
+      if (koplingPressed) sfx.playClutchPedal(false);
+      koplingPressed = false;
+    }
     if (e.code === "Space") setHornUp();
   });
 
@@ -3514,8 +4047,9 @@
       simTime += dt;
       updateWeatherAndTime(dt, stepScale);
       const isPortraitMenu = getEffectivePortrait(viewW, viewH);
-      const menuCamX = bus.x - viewW * (isPortraitMenu ? 0.44 : 0.38);
-      updateRainSplashes(dt, stepScale, menuCamX, viewW);
+      const menuWorldW = viewW / CAMERA_ZOOM;
+      const menuCamX = bus.x - menuWorldW * (isPortraitMenu ? 0.44 : 0.38);
+      updateRainSplashes(dt, stepScale, menuCamX, menuWorldW);
       const roadInfo = getRoadAtX(bus.x, LEFT_LANE_OFFSETS[0]);
       bus.y = roadInfo.y;
       bus.angle = roadInfo.angle;
@@ -3532,6 +4066,42 @@
     simTime += dt;
     if (toastTimer > 0) toastTimer = Math.max(0, toastTimer - dt);
     if (doorHintCooldown > 0) doorHintCooldown = Math.max(0, doorHintCooldown - dt);
+    if (fuelWarningCooldown > 0) fuelWarningCooldown = Math.max(0, fuelWarningCooldown - dt);
+    if (spbuHintCooldown > 0) spbuHintCooldown = Math.max(0, spbuHintCooldown - dt);
+    if (clutchHintCooldown > 0) clutchHintCooldown = Math.max(0, clutchHintCooldown - dt);
+
+    // Interpolasi kopling (0 = diinjak penuh / lepas tenaga, 1 = terhubung ke roda)
+    const targetClutch = koplingPressed ? 0.0 : 1.0;
+    const clutchLerp = 1 - Math.pow(1 - (koplingPressed ? 0.34 : 0.22), stepScale);
+    clutchEngage += (targetClutch - clutchEngage) * clutchLerp;
+    if (Math.abs(targetClutch - clutchEngage) < 0.005) clutchEngage = targetClutch;
+
+    // Konsumsi BBM saat mesin menyala (mempertimbangkan RPM & bukaan gas)
+    if (!ss && fuel > 0) {
+      const rpmLoad = Math.max(0, (engineRpm - 750) / 2450);
+      const throttleLoad = gasPressed ? 0.42 + rpmLoad * 0.35 : 0.07;
+      const fuelBurnRate = 0.014 + (rpmLoad * 0.45 + throttleLoad) * 0.115;
+      fuel = Math.max(0, fuel - fuelBurnRate * dt);
+
+      if (fuel <= 20 && fuel > 0 && fuelWarningCooldown <= 0) {
+        fuelWarningCooldown = 18.0;
+        const nearSpbu = getNearestUpcomingSpbu(bus.x);
+        const spbuDistStr = nearSpbu
+          ? ` (${Math.max(0, (nearSpbu.x - bus.x) / PX_PER_KM).toFixed(1)} km lagi)`
+          : "";
+        showToast(
+          `⛽ BBM menipis (${Math.round(fuel)}%)! Segera mampir ke SPBU terdekat${spbuDistStr}.`,
+          3.6,
+          "rgba(217, 119, 6, 0.94)"
+        );
+      } else if (fuel <= 0) {
+        fuel = 0;
+        ss = true;
+        sfx.stopEngineStartingLoop();
+        sfx.playEngineStop(0.80);
+        showToast("⛽ BBM HABIS! Mesin mati — berhenti di SPBU untuk mengisi ulang.", 4.2, "rgba(220, 38, 38, 0.95)");
+      }
+    }
 
     const targetDoor = doorOpen ? 1.0 : 0.0;
     const doorLerp = 1 - Math.pow(1 - 0.14, stepScale);
@@ -3540,60 +4110,139 @@
 
     updateWeatherAndTime(dt, stepScale);
     const isPortraitPlay = getEffectivePortrait(viewW, viewH);
-    const playCamX = bus.x - viewW * (isPortraitPlay ? 0.44 : 0.38);
-    updateRainSplashes(dt, stepScale, playCamX, viewW);
+    const playWorldW = viewW / CAMERA_ZOOM;
+    const playCamX = bus.x - playWorldW * (isPortraitPlay ? 0.44 : 0.38);
+    updateRainSplashes(dt, stepScale, playCamX, playWorldW);
 
-    if (!shifterDragging) {
-      const stiffness = 0.28 * stepScale;
-      const damping = Math.pow(0.62, stepScale);
-      const force = (shifterTargetSlot - shifterPos) * stiffness;
-      shifterVel = (shifterVel + force) * damping;
-      shifterPos += shifterVel * stepScale;
-      if (Math.abs(shifterTargetSlot - shifterPos) < 0.002 && Math.abs(shifterVel) < 0.002) {
-        shifterPos = shifterTargetSlot;
-        shifterVel = 0;
+    // Animasi pegas tuas persneling H-Gate 6 percepatan
+    {
+      const targetSpec = GEAR_SPECS[currentGear] || GEAR_SPECS["N"];
+      const stiffness = 0.30 * stepScale;
+      const damping = Math.pow(0.60, stepScale);
+      shifterVelX = (shifterVelX + (targetSpec.gateCol - shifterGateX) * stiffness) * damping;
+      shifterVelY = (shifterVelY + (targetSpec.gateRow - shifterGateY) * stiffness) * damping;
+      shifterGateX += shifterVelX * stepScale;
+      shifterGateY += shifterVelY * stepScale;
+      if (Math.abs(targetSpec.gateCol - shifterGateX) < 0.002 && Math.abs(shifterVelX) < 0.002) {
+        shifterGateX = targetSpec.gateCol;
+        shifterVelX = 0;
+      }
+      if (Math.abs(targetSpec.gateRow - shifterGateY) < 0.002 && Math.abs(shifterVelY) < 0.002) {
+        shifterGateY = targetSpec.gateRow;
+        shifterVelY = 0;
       }
     }
 
     let targetPitch = 0;
+    const activeGearSpec = GEAR_SPECS[currentGear] || GEAR_SPECS["N"];
+    const driveCoupled = !ss && currentGear !== "N" && clutchEngage > 0.25;
 
-    if (!ss && gasPressed) {
-      if (N) {
-        if (n < 2) n = Math.min(2, n + 0.05 * stepScale);
-      } else if (R_D) {
-        if (speed < MAX_SPEED_KMH) {
-          let accel = 0.13;
-          if (speed >= 50) accel = 0.022;
-          else if (speed >= 38) accel = 0.055;
-          speed = Math.min(MAX_SPEED_KMH, speed + accel * stepScale);
-        }
-        targetPitch = -0.014;
+    // Simulasi putaran mesin (RPM) & rev counter
+    if (ss) {
+      engineRpm = Math.max(0, engineRpm - 65 * stepScale);
+      n = 0;
+    } else {
+      const IDLE_RPM = 750;
+      const MAX_RPM = 3200;
+      if (gasPressed && (currentGear === "N" || clutchEngage < 0.45)) {
+        n = Math.min(2.0, n + 0.068 * stepScale);
+      } else if (!gasPressed) {
+        n = Math.max(0.0, n - 0.032 * stepScale);
+      }
+      const freeRevRpm = IDLE_RPM + (n / 2.0) * (MAX_RPM - IDLE_RPM);
+      if (currentGear === "N" || clutchEngage < 0.25) {
+        const freeLerpRate = gasPressed ? 0.20 : 0.065;
+        engineRpm += (freeRevRpm - engineRpm) * Math.min(1, freeLerpRate * stepScale);
       } else {
+        const gearRatioFrac = Math.min(1.12, Math.abs(speed) / Math.max(1, activeGearSpec.maxSpeed));
+        const wheelCoupledRpm = IDLE_RPM + gearRatioFrac * (MAX_RPM - IDLE_RPM);
+        const blendedTargetRpm = freeRevRpm * (1 - clutchEngage) + wheelCoupledRpm * clutchEngage;
+        engineRpm += (blendedTargetRpm - engineRpm) * Math.min(1, 0.22 * stepScale);
+        n = Math.max(0, Math.min(2, ((engineRpm - IDLE_RPM) / (MAX_RPM - IDLE_RPM)) * 2));
+      }
+
+      // Lacak boost turbocharger & suara blow-off saat lepas gas di RPM tinggi
+      const currentRpmNorm = Math.max(0, (engineRpm - IDLE_RPM) / (MAX_RPM - IDLE_RPM));
+      if (gasPressed && currentRpmNorm > 0.35) {
+        lastTurboBoost = Math.max(lastTurboBoost, currentRpmNorm);
+      } else if (!gasPressed && prevGasPressed && lastTurboBoost > 0.42) {
+        sfx.playTurboBlowoff(lastTurboBoost);
+        lastTurboBoost = 0;
+      } else if (!gasPressed) {
+        lastTurboBoost = Math.max(0, lastTurboBoost - 0.03 * stepScale);
+      }
+    }
+
+    // Akselerasi transmisi manual 6 gigi + kopling
+    if (driveCoupled && gasPressed) {
+      if (currentGear === "R") {
         if (speed > -MAX_REV_SPEED_KMH) {
-          speed = Math.max(-MAX_REV_SPEED_KMH, speed - 0.09 * stepScale);
+          const revAccel = activeGearSpec.peakAccel * clutchEngage;
+          speed = Math.max(-MAX_REV_SPEED_KMH, speed - revAccel * stepScale);
         }
-        targetPitch = 0.014;
+        targetPitch = 0.015;
+      } else {
+        const gearMax = activeGearSpec.maxSpeed;
+        const gearMin = activeGearSpec.minSpeed;
+        if (speed < gearMax) {
+          // Kurva torsi: berat/lugging jika gigi terlalu tinggi di kecepatan rendah, dan melandai menjelang redline gigi
+          const luggingFactor = gearMin > 0 && speed < gearMin
+            ? 0.26 + 0.74 * (Math.max(0, speed) / gearMin)
+            : 1.0;
+          const ceilingRatio = Math.max(0, speed) / gearMax;
+          const redlineTaper = ceilingRatio > 0.86
+            ? Math.max(0.08, 1.0 - ((ceilingRatio - 0.86) / 0.14) * 0.92)
+            : 1.0;
+          const accel = activeGearSpec.peakAccel * luggingFactor * redlineTaper * clutchEngage;
+          speed = Math.min(gearMax, speed + accel * stepScale);
+        }
+        targetPitch = -0.015;
       }
     } else {
-      if (n > 0) n = Math.max(0, n - 0.08 * stepScale);
-      const drag = (Math.abs(speed) > 46 ? 0.055 : 0.032) * stepScale;
-      if (speed > 0) speed = Math.max(0, speed - drag);
-      else if (speed < 0) speed = Math.min(0, speed + drag);
+      const absSpd = Math.abs(speed);
+      const aeroDrag = (absSpd > 170 ? 0.086 : absSpd > 100 ? 0.060 : absSpd > 46 ? 0.040 : 0.025) * stepScale;
+      // Engine braking aktif saat gigi masuk dan kopling tidak diinjak
+      const engBrake = driveCoupled && !gasPressed
+        ? activeGearSpec.engineBrake * (0.45 + 0.55 * Math.min(1, absSpd / Math.max(1, activeGearSpec.maxSpeed))) * clutchEngage * stepScale
+        : 0;
+      const totalDecel = aeroDrag + engBrake;
+      if (speed > 0) speed = Math.max(0, speed - totalDecel);
+      else if (speed < 0) speed = Math.min(0, speed + totalDecel);
     }
 
+    // Pengereman progresif lebih pakem di kecepatan tinggi + suara rem angin (air brake)
     if (remPressed) {
-      const brakePower = (weatherRainIntensity > 0.4 ? 0.34 : 0.42) * stepScale;
+      const absSpd = Math.abs(speed);
+      const speedBrakeScale =
+        absSpd > 190 ? 2.55 :
+        absSpd > 140 ? 2.15 :
+        absSpd > 90  ? 1.72 :
+        absSpd > 45  ? 1.32 : 1.08;
+      const baseBrake = weatherRainIntensity > 0.4 ? 0.62 : 0.80;
+      const brakePower = baseBrake * speedBrakeScale * stepScale;
       if (speed > 0) {
+        const prevSpd = speed;
         speed = Math.max(0, speed - brakePower);
-        targetPitch = 0.022;
+        highSpeedBrakeAccum += (prevSpd - speed);
+        targetPitch = Math.min(0.032, 0.016 + (absSpd / 250) * 0.016);
       } else if (speed < 0) {
+        const prevSpd = speed;
         speed = Math.min(0, speed + brakePower);
+        highSpeedBrakeAccum += (speed - prevSpd);
         targetPitch = -0.022;
       }
+    } else if (prevRemPressed && highSpeedBrakeAccum > 16) {
+      sfx.playAirBrakeRelease(Math.min(1, highSpeedBrakeAccum / 72));
+      highSpeedBrakeAccum = 0;
+    } else if (Math.abs(speed) < 0.5) {
+      highSpeedBrakeAccum = 0;
     }
 
+    prevRemPressed = remPressed;
+    prevGasPressed = gasPressed;
+
     speed = Math.max(-MAX_REV_SPEED_KMH, Math.min(MAX_SPEED_KMH, speed));
-    jarum = N ? (n / 2) * SPEEDO_DISPLAY_MAX : Math.abs(speed);
+    jarum = (currentGear === "N" || koplingPressed) ? (n / 2) * SPEEDO_DISPLAY_MAX : Math.abs(speed);
     const busPitchLerp = 1 - Math.pow(1 - 0.12, stepScale);
     bus.pitch += (targetPitch - bus.pitch) * busPitchLerp;
 
@@ -3609,6 +4258,7 @@
     bus.angle = roadInfo.angle;
 
     updateBusStopBoarding();
+    updateGasStationRefueling(dt);
     updateNpcTraffic(dt, stepScale);
     checkTrafficViolations();
 
@@ -3651,26 +4301,27 @@
   // =========================================================================
   function computeHudLayout(w, h) {
     const isPortrait = getEffectivePortrait(w, h);
-    const pad = isPortrait ? Math.max(12, Math.round(w * 0.035)) : Math.max(18, Math.round(w * 0.025));
+    const pad = isPortrait ? Math.max(10, Math.round(w * 0.028)) : Math.max(18, Math.round(w * 0.025));
     const bottomPad = isPortrait ? Math.max(16, Math.round(h * 0.022)) : Math.max(14, Math.round(h * 0.032));
 
     const pedalW = isPortrait
-      ? Math.round(Math.min(54, Math.max(42, w * 0.125)))
-      : Math.round(Math.min(56, Math.max(44, h * 0.135)));
-    const pedalH = Math.round(pedalW * 1.66);
+      ? Math.round(Math.min(48, Math.max(38, w * 0.112)))
+      : Math.round(Math.min(54, Math.max(42, h * 0.132)));
+    const pedalH = Math.round(pedalW * 1.72);
 
     const btnSize = isPortrait
-      ? Math.round(Math.min(40, Math.max(34, w * 0.095)))
+      ? Math.round(Math.min(38, Math.max(32, w * 0.09)))
       : Math.round(Math.min(42, Math.max(34, h * 0.102)));
 
     const shifterW = isPortrait
-      ? Math.round(Math.min(46, Math.max(38, w * 0.108)))
-      : Math.round(Math.min(50, Math.max(40, h * 0.12)));
+      ? Math.round(Math.min(82, Math.max(66, w * 0.195)))
+      : Math.round(Math.min(96, Math.max(76, h * 0.22)));
 
-    const gap = isPortrait ? 7 : 10;
+    const gap = isPortrait ? 5 : 9;
 
-    // 1. Kiri Bawah: Pedal REM + Tombol Klakson tepat di atas REM
+    // 1. Kiri Bawah: Pedal REM (paling pinggir kiri) + Pedal KOPLING di sampingnya + Tombol Klakson di atas REM
     const rem = { x: pad, y: h - bottomPad - pedalH, w: pedalW, h: pedalH };
+    const kopling = { x: rem.x + pedalW + gap, y: h - bottomPad - pedalH, w: pedalW, h: pedalH };
     const hornBtn = {
       x: rem.x + (pedalW - btnSize) / 2,
       y: rem.y - gap - btnSize,
@@ -3687,8 +4338,8 @@
       h: btnSize,
     };
 
-    // 3. Area Kosong Bawah: Speedometer Kecil + Persneling
-    const innerLeft = rem.x + rem.w + gap;
+    // 3. Area Tengah Bawah: Speedometer + Persneling H-Gate 6 Gigi
+    const innerLeft = kopling.x + kopling.w + gap;
     const innerRight = gas.x - gap;
 
     const shifter = {
@@ -3706,12 +4357,12 @@
       h: btnSize,
     };
 
-    const spmMaxW = Math.max(76, shifter.x - gap - innerLeft);
+    const spmMaxW = Math.max(74, shifter.x - gap - innerLeft);
     const spmTargetW = isPortrait
-      ? Math.min(106, spmMaxW)
-      : Math.min(126, spmMaxW);
+      ? Math.min(118, spmMaxW)
+      : Math.min(144, spmMaxW);
     const spmW = Math.round(spmTargetW);
-    const spmH = Math.round(spmW * 0.48);
+    const spmH = Math.round(Math.min(pedalH, spmW * 0.54));
 
     const midSpaceLeft = innerLeft;
     const midSpaceRight = shifter.x - gap;
@@ -3733,6 +4384,7 @@
     return {
       isPortrait,
       topBar: { x: topBarX, y: topBarY, w: topBarW, h: topBarH },
+      kopling,
       rem,
       horn: hornBtn,
       gas,
@@ -3808,6 +4460,28 @@
     ctx.restore();
   }
 
+  const H_GATE_CELLS = [
+    { gear: "1", col: 0, row: 0 },
+    { gear: "3", col: 1, row: 0 },
+    { gear: "5", col: 2, row: 0 },
+    { gear: "N", col: 3, row: 0 },
+    { gear: "2", col: 0, row: 1 },
+    { gear: "4", col: 1, row: 1 },
+    { gear: "6", col: 2, row: 1 },
+    { gear: "R", col: 3, row: 1 },
+  ];
+
+  function selectGearFromShifterPoint(px, py, rect) {
+    const colW = rect.w / 4;
+    const rowH = rect.h / 2;
+    const col = Math.max(0, Math.min(3, Math.floor((px - rect.x) / colW)));
+    const row = Math.max(0, Math.min(1, Math.floor((py - rect.y) / rowH)));
+    const found = H_GATE_CELLS.find((c) => c.col === col && c.row === row);
+    if (found) {
+      setGear(found.gear, false);
+    }
+  }
+
   function drawPhysicsGearbox(rect) {
     ctx.save();
     ctx.translate(rect.x, rect.y);
@@ -3822,59 +4496,72 @@
     ctx.roundRect(0, 0, rect.w, rect.h, 12);
     ctx.fill();
 
-    const activeAccent =
-      shifterTargetSlot === 0 ? "#34d399" : shifterTargetSlot === 1 ? "#fbbf24" : "#f87171";
+    const activeSpec = GEAR_SPECS[currentGear] || GEAR_SPECS["N"];
+    const activeAccent = activeSpec.color;
     ctx.lineWidth = 1.6;
     ctx.strokeStyle = shifterDragging ? activeAccent : "rgba(148, 163, 184, 0.36)";
     ctx.stroke();
 
-    const topY = 16;
-    const botY = rect.h - 16;
+    const padX = Math.max(11, Math.round(rect.w * 0.15));
+    const topY = 20;
+    const botY = rect.h - 20;
     const midY = (topY + botY) * 0.5;
-    const trackX = rect.w * 0.34;
+    const stepX = (rect.w - padX * 2) / 3;
 
-    ctx.fillStyle = "rgba(2, 6, 23, 0.58)";
+    // Alur rel H-Gate cekung gelap dengan bingkai tipis (menyamai gaya visual automatic)
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
     ctx.beginPath();
-    ctx.roundRect(trackX - 3.5, topY - 4, 7, botY - topY + 8, 3.5);
-    ctx.fill();
+    ctx.moveTo(padX, midY);
+    ctx.lineTo(padX + stepX * 3, midY);
+    for (let c = 0; c < 4; c++) {
+      const gx = padX + c * stepX;
+      ctx.moveTo(gx, topY);
+      ctx.lineTo(gx, botY);
+    }
     ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 7.5;
     ctx.stroke();
 
-    const gears = [
-      { label: "D", color: "#34d399", y: topY },
-      { label: "N", color: "#fbbf24", y: midY },
-      { label: "R", color: "#f87171", y: botY },
-    ];
+    ctx.strokeStyle = "rgba(2, 6, 23, 0.72)";
+    ctx.lineWidth = 5.5;
+    ctx.stroke();
 
-    gears.forEach((gItem, idx) => {
-      const isSelected = shifterTargetSlot === idx;
-      ctx.fillStyle = isSelected ? gItem.color : "rgba(148, 163, 184, 0.35)";
+    // Takik (notch) tiap slot gigi & label bersih bergaya automatic
+    H_GATE_CELLS.forEach((cell) => {
+      const gx = padX + cell.col * stepX;
+      const gy = cell.row === 0 ? topY : botY;
+      const isSelected = currentGear === cell.gear;
+      const cellSpec = GEAR_SPECS[cell.gear];
+
+      ctx.fillStyle = isSelected ? cellSpec.color : "rgba(148, 163, 184, 0.35)";
       ctx.beginPath();
-      ctx.roundRect(trackX - 6, gItem.y - 1.8, 12, 3.6, 1.8);
+      ctx.roundRect(gx - 5, gy - 1.6, 10, 3.2, 1.6);
       ctx.fill();
 
-      ctx.fillStyle = isSelected ? gItem.color : "#94a3b8";
+      const labelY = cell.row === 0 ? 9.5 : rect.h - 9.5;
+      ctx.fillStyle = isSelected ? cellSpec.color : "#94a3b8";
       ctx.font = isSelected
-        ? "600 11px system-ui, -apple-system, sans-serif"
-        : "500 10px system-ui, -apple-system, sans-serif";
+        ? "600 10.5px system-ui, -apple-system, sans-serif"
+        : "500 9.5px system-ui, -apple-system, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(gItem.label, rect.w * 0.72, gItem.y + 0.5);
+      ctx.fillText(cell.gear, gx, labelY);
     });
 
-    const normPos = Math.max(0, Math.min(2, shifterPos)) / 2;
-    const knobY = topY + normPos * (botY - topY);
-    const knobR = Math.min(9.5, rect.w * 0.21);
+    // Kenop tuas persneling bulat gelap dengan ring aksen & titik tengah (gaya automatic)
+    const knobX = padX + Math.max(0, Math.min(3, shifterGateX)) * stepX;
+    const knobY = topY + Math.max(0, Math.min(1, shifterGateY)) * (botY - topY);
+    const knobR = Math.min(8.2, stepX * 0.43);
 
     ctx.fillStyle = "rgba(2, 6, 23, 0.55)";
     ctx.beginPath();
-    ctx.arc(trackX + 1, knobY + 2, knobR, 0, Math.PI * 2);
+    ctx.arc(knobX + 1, knobY + 2, knobR, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.fillStyle = "#1e293b";
     ctx.beginPath();
-    ctx.arc(trackX, knobY, knobR, 0, Math.PI * 2);
+    ctx.arc(knobX, knobY, knobR, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.strokeStyle = activeAccent;
@@ -3883,7 +4570,7 @@
 
     ctx.fillStyle = activeAccent;
     ctx.beginPath();
-    ctx.arc(trackX, knobY, 2.5, 0, Math.PI * 2);
+    ctx.arc(knobX, knobY, 2.3, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.restore();
@@ -3893,7 +4580,7 @@
     ctx.save();
     ctx.translate(rect.x, rect.y);
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.66)";
+    ctx.fillStyle = "rgba(15, 23, 42, 0.68)";
     ctx.beginPath();
     ctx.roundRect(0, 0, rect.w, rect.h, 11);
     ctx.fill();
@@ -3902,9 +4589,21 @@
     ctx.strokeStyle = "rgba(148, 163, 184, 0.36)";
     ctx.stroke();
 
+    if (koplingPressed) {
+      ctx.fillStyle = "rgba(14, 116, 144, 0.85)";
+      ctx.beginPath();
+      ctx.roundRect(rect.w - 23, 4, 18, 14, 4);
+      ctx.fill();
+      ctx.fillStyle = "#e0f2fe";
+      ctx.font = "700 7.5px system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("KPL", rect.w - 14, 11.2);
+    }
+
     const cx = rect.w * 0.5;
     const cy = rect.h - 6;
-    const rad = Math.min(rect.w * 0.43, rect.h - 10);
+    const rad = Math.min(rect.w * 0.43, rect.h - 11);
 
     ctx.strokeStyle = "rgba(203, 213, 225, 0.32)";
     ctx.lineWidth = 1.5;
@@ -3931,7 +4630,7 @@
       ctx.lineTo(cx + Math.cos(ang) * rad, cy + Math.sin(ang) * rad);
       ctx.stroke();
 
-      if (isMajor && rect.w >= 96) {
+      if (isMajor && rect.w >= 102) {
         const val = i * 10;
         const labelR = rad - 10;
         const lx = cx + Math.cos(ang) * labelR;
@@ -3943,13 +4642,13 @@
 
     const kmh = Math.min(250, Math.round(Math.abs(speed)));
     ctx.fillStyle = "#f8fafc";
-    ctx.font = `600 ${Math.max(9, Math.round(rect.h * 0.24))}px system-ui, -apple-system, sans-serif`;
+    ctx.font = `600 ${Math.max(9, Math.round(rect.h * 0.23))}px system-ui, -apple-system, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(`${kmh}`, cx, cy - rad * 0.36);
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = "500 6px system-ui, -apple-system, sans-serif";
+    ctx.font = "500 5.8px system-ui, -apple-system, sans-serif";
     ctx.fillText("KM/H", cx, cy - rad * 0.13);
 
     const ratio = Math.max(0, Math.min(1, jarum / SPEEDO_DISPLAY_MAX));
@@ -4032,20 +4731,23 @@
     const colRightMaxW = contentW * 0.34;
     const centerX = contentLeft + contentW * 0.50;
 
-    // Baris 1: Saldo Uang (kiri), Penumpang (tengah), Tilang (kanan)
+    // Baris 1: Saldo Uang (kiri), Penumpang & BBM (tengah), Tilang (kanan)
     const row1Y = pillY + 15;
+    const fuelPct = Math.round(fuel);
+    const fuelColor = fuelPct <= 18 ? "#f87171" : fuelPct <= 35 ? "#fbbf24" : "#34d399";
+
     ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
     ctx.fillStyle = money < 0 ? "#f87171" : "#34d399";
     ctx.textAlign = "left";
     ctx.fillText(`💰 ${formatRupiah(money)}`, contentLeft, row1Y, colLeftMaxW);
 
-    ctx.fillStyle = "#f8fafc";
+    ctx.fillStyle = fuelColor;
     ctx.textAlign = "center";
     ctx.fillText(
-      isNarrow ? `👥 ${passengers}/${MAX_PASSENGERS}` : `👥 Penumpang: ${passengers}/${MAX_PASSENGERS}`,
+      isNarrow ? `👥${passengers}/${MAX_PASSENGERS} • ⛽${fuelPct}%` : `👥 ${passengers}/${MAX_PASSENGERS} • ⛽ ${fuelPct}%`,
       centerX,
       row1Y,
-      colCenterMaxW
+      colCenterMaxW * 1.18
     );
 
     ctx.fillStyle = ticketsCount > 0 ? "#f87171" : "#cbd5e1";
@@ -4158,7 +4860,10 @@
 
     let bannerMsg = "";
     let bannerBg = toastBgColor;
-    if (toastTimer > 0 && toastText) {
+    if (isRefueling) {
+      bannerMsg = `⛽ MENGISI BBM... ${Math.round(fuel)}% • Saldo: ${formatRupiah(money)}`;
+      bannerBg = "rgba(2, 132, 199, 0.92)";
+    } else if (toastTimer > 0 && toastText) {
       bannerMsg = toastText;
     } else if (doorOpen && Math.abs(speed) > 10) {
       bannerMsg = "⚠️ PINTU TERBUKA! Tutup pintu (tombol PINTU / [O]) demi keselamatan!";
@@ -4764,10 +5469,12 @@
     physH = Math.max(320, Math.round(rawH || 640));
     recomputeVirtualViewport();
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR);
     canvas.width = Math.max(1, Math.floor(physW * dpr));
     canvas.height = Math.max(1, Math.floor(physH * dpr));
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
   }
   window.addEventListener("resize", resize);
   window.addEventListener("orientationchange", () => {
@@ -4860,11 +5567,12 @@
     if (alpha <= 0.001) return;
     ctx.save();
     ctx.globalAlpha = alpha;
-    const tileW = tile.width;
+    const tileW = tile._logicalW || tile.width;
+    const tileH = tile._logicalH || tile.height;
     const startIdx = Math.floor((shiftX - tileW) / tileW);
     const endIdx = Math.ceil((shiftX + viewW + tileW) / tileW);
     for (let i = startIdx; i <= endIdx; i++) {
-      ctx.drawImage(tile, i * tileW - shiftX, horizonY - tile.height + yOffset);
+      ctx.drawImage(tile, i * tileW - shiftX, horizonY - tileH + yOffset, tileW, tileH);
     }
     ctx.restore();
   }
@@ -4891,8 +5599,8 @@
   const NEAR_TILES = [nearHillTile, nearVillageTile, nearCityTile];
 
   function updateRainSplashes(dt, stepScale, camX, w) {
-    if (weatherRainIntensity > 0.05 && rainSplashes.length < 75) {
-      const spawnCount = Math.floor(weatherRainIntensity * 3.2 * stepScale + Math.random());
+    if (weatherRainIntensity > 0.05 && rainSplashes.length < 56) {
+      const spawnCount = Math.floor(weatherRainIntensity * 2.6 * stepScale + Math.random());
       for (let i = 0; i < spawnCount; i++) {
         const sx = camX - 40 + Math.random() * (w + 80);
         const roadOffsetY = -56 + Math.random() * 91;
@@ -4914,18 +5622,21 @@
       const s = rainSplashes[i];
       s.life += dt;
       if (s.life >= s.maxLife) {
-        rainSplashes.splice(i, 1);
+        rainSplashes[i] = rainSplashes[rainSplashes.length - 1];
+        rainSplashes.pop();
       }
     }
 
-    if (weatherRainIntensity > 0.2 && Math.abs(speed) > 8 && tireSplashes.length < 60) {
+    if (weatherRainIntensity > 0.2 && Math.abs(speed) > 8 && tireSplashes.length < 42) {
       const cosA = Math.cos(bus.angle);
       const sinA = Math.sin(bus.angle);
       const dirSign = speed >= 0 ? -1 : 1;
       const sprayProb = 1 - Math.pow(1 - Math.min(0.75, (Math.abs(speed) / 50) * weatherRainIntensity), stepScale);
 
-      [REAR_AXLE_X, FRONT_AXLE_X].forEach((axleX) => {
+      const axles = [REAR_AXLE_X, FRONT_AXLE_X];
+      for (let a = 0; a < 2; a++) {
         if (Math.random() < sprayProb) {
+          const axleX = axles[a];
           const wx = bus.x + axleX * cosA;
           const wy = bus.y + axleX * sinA;
           tireSplashes.push({
@@ -4938,7 +5649,7 @@
             maxLife: 0.28 + Math.random() * 0.14,
           });
         }
-      });
+      }
     }
 
     for (let i = tireSplashes.length - 1; i >= 0; i--) {
@@ -4948,7 +5659,8 @@
       t.vy += 0.08 * stepScale;
       t.life += dt;
       if (t.life >= t.maxLife) {
-        tireSplashes.splice(i, 1);
+        tireSplashes[i] = tireSplashes[tireSplashes.length - 1];
+        tireSplashes.pop();
       }
     }
   }
@@ -4957,35 +5669,44 @@
     if (rainSplashes.length === 0 && tireSplashes.length === 0) return;
     ctx.save();
 
+    const baseAlpha = 0.28 + weatherRainIntensity * 0.32;
+    ctx.lineWidth = 0.85;
+    for (let pass = 0; pass < 2; pass++) {
+      const passAlpha = pass === 0 ? baseAlpha * 0.85 : baseAlpha * 0.38;
+      ctx.strokeStyle = `rgba(224, 242, 254, ${passAlpha.toFixed(2)})`;
+      ctx.beginPath();
+      for (let i = 0; i < rainSplashes.length; i++) {
+        const s = rainSplashes[i];
+        const prog = s.life / s.maxLife;
+        if ((pass === 0 && prog >= 0.5) || (pass === 1 && prog < 0.5)) continue;
+        const rx = 0.8 + s.maxRx * prog;
+        const ry = 0.3 + s.maxRy * prog;
+        ctx.moveTo(s.x + rx, s.y);
+        ctx.ellipse(s.x, s.y, rx, ry, 0, 0, Math.PI * 2);
+      }
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = `rgba(224, 242, 254, ${Math.min(0.85, baseAlpha * 0.95).toFixed(2)})`;
     for (let i = 0; i < rainSplashes.length; i++) {
       const s = rainSplashes[i];
       const prog = s.life / s.maxLife;
-      const alpha = (1 - prog) * (0.28 + weatherRainIntensity * 0.32);
-
-      const rx = 0.8 + s.maxRx * prog;
-      const ry = 0.3 + s.maxRy * prog;
-
-      ctx.strokeStyle = `rgba(224, 242, 254, ${alpha.toFixed(3)})`;
-      ctx.lineWidth = 0.85;
-      ctx.beginPath();
-      ctx.ellipse(s.x, s.y, rx, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
       if (prog < 0.65) {
         const arcY = Math.sin((prog / 0.65) * Math.PI) * s.bounceH;
         const spreadX = prog * 3.2;
-        ctx.fillStyle = `rgba(224, 242, 254, ${(alpha * 1.15).toFixed(3)})`;
         ctx.fillRect(s.x - spreadX, s.y - arcY, 1.1, 1.1);
         ctx.fillRect(s.x + spreadX, s.y - arcY * 0.85, 1.1, 1.1);
       }
     }
 
-    for (let i = 0; i < tireSplashes.length; i++) {
-      const t = tireSplashes[i];
-      const alpha = (1 - t.life / t.maxLife) * 0.42;
-      ctx.fillStyle = `rgba(224, 242, 254, ${alpha.toFixed(3)})`;
+    if (tireSplashes.length > 0) {
+      ctx.fillStyle = "rgba(224, 242, 254, 0.32)";
       ctx.beginPath();
-      ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+      for (let i = 0; i < tireSplashes.length; i++) {
+        const t = tireSplashes[i];
+        ctx.moveTo(t.x + t.r, t.y);
+        ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+      }
       ctx.fill();
     }
 
@@ -4995,11 +5716,11 @@
   function drawRainOverlay(w, h, stepScale = 1.0) {
     if (weatherRainIntensity <= 0.02) return;
     ctx.save();
-    ctx.strokeStyle = `rgba(186, 230, 253, ${0.22 + weatherRainIntensity * 0.34})`;
+    ctx.strokeStyle = `rgba(186, 230, 253, ${(0.22 + weatherRainIntensity * 0.34).toFixed(2)})`;
     ctx.lineWidth = 0.85;
     ctx.lineCap = "round";
 
-    const windShift = -2.6 - speed * 0.08;
+    const windShift = -2.6 - Math.min(18, Math.abs(speed) * 0.075);
     const activeDrops = Math.floor(rainDrops.length * Math.min(1, weatherRainIntensity / 0.62));
 
     ctx.beginPath();
@@ -5031,7 +5752,7 @@
     recomputeVirtualViewport();
     stepSimulation(dt, stepScale);
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR);
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (virtualRot === 1) {
@@ -5068,11 +5789,15 @@
     const finalMid = lerpRgb(dayMid, SKY_PALETTE_NIGHT.mid, nightAmt);
     const finalBot = lerpRgb(dayBot, SKY_PALETTE_NIGHT.bot, nightAmt);
 
-    const skyGrad = ctx.createLinearGradient(0, 0, 0, h * 0.78);
-    skyGrad.addColorStop(0, finalTop);
-    skyGrad.addColorStop(0.55, finalMid);
-    skyGrad.addColorStop(1, finalBot);
-    ctx.fillStyle = skyGrad;
+    const skyKey = `${Math.round(h)}|${finalTop}|${finalMid}|${finalBot}`;
+    if (!render._skyCache || render._skyCache.key !== skyKey) {
+      const grad = ctx.createLinearGradient(0, 0, 0, h * 0.78);
+      grad.addColorStop(0, finalTop);
+      grad.addColorStop(0.55, finalMid);
+      grad.addColorStop(1, finalBot);
+      render._skyCache = { key: skyKey, grad };
+    }
+    ctx.fillStyle = render._skyCache.grad;
     ctx.fillRect(0, 0, w, h);
 
     if (lighting.twilight > 0.02) {
@@ -5114,15 +5839,15 @@
       const sunY = (isPortrait ? h * 0.28 : h * 0.34) - sunArc * (isPortrait ? h * 0.16 : h * 0.20);
       const sunAlpha = Math.min(1, lighting.dayFactor * 1.3) * (1 - weatherCloudiness * 0.8);
 
-      const sunHalo = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 125);
-      sunHalo.addColorStop(0, `rgba(255, 251, 235, ${0.95 * sunAlpha})`);
-      sunHalo.addColorStop(0.22, `rgba(254, 240, 138, ${0.42 * sunAlpha})`);
-      sunHalo.addColorStop(0.6, `rgba(253, 224, 71, ${0.12 * sunAlpha})`);
-      sunHalo.addColorStop(1, "rgba(253, 224, 71, 0)");
-      ctx.fillStyle = sunHalo;
-      ctx.beginPath();
-      ctx.arc(sunX, sunY, 125, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, sunAlpha));
+      drawCachedGlow(ctx, sunX, sunY, 125, 125, "sun_halo", [
+        [0, "rgba(255, 251, 235, 0.95)"],
+        [0.22, "rgba(254, 240, 138, 0.42)"],
+        [0.6, "rgba(253, 224, 71, 0.12)"],
+        [1, "rgba(253, 224, 71, 0)"],
+      ]);
+      ctx.restore();
     } else if (lighting.dayFactor <= 0.32 && weatherCloudiness < 0.80) {
       const nightProg = dayPhase > 0.75 ? (dayPhase - 0.75) / 0.5 : (dayPhase + 0.25) / 0.5;
       const moonX = w * (0.18 + Math.max(0, Math.min(1, nightProg)) * 0.64);
@@ -5131,15 +5856,13 @@
       const moonAlpha = Math.min(1, ((0.32 - lighting.dayFactor) / 0.22) * 1.15) * (1 - weatherCloudiness * 0.75);
 
       ctx.save();
-      const moonOuterGlow = ctx.createRadialGradient(moonX, moonY, 10, moonX, moonY, 130);
-      moonOuterGlow.addColorStop(0, `rgba(255, 255, 255, ${0.95 * moonAlpha})`);
-      moonOuterGlow.addColorStop(0.18, `rgba(224, 242, 254, ${0.58 * moonAlpha})`);
-      moonOuterGlow.addColorStop(0.50, `rgba(147, 197, 253, ${0.22 * moonAlpha})`);
-      moonOuterGlow.addColorStop(1, "rgba(147, 197, 253, 0)");
-      ctx.fillStyle = moonOuterGlow;
-      ctx.beginPath();
-      ctx.arc(moonX, moonY, 130, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = Math.max(0, Math.min(1, moonAlpha));
+      drawCachedGlow(ctx, moonX, moonY, 130, 130, "moon_glow", [
+        [0, "rgba(255, 255, 255, 0.95)"],
+        [0.18, "rgba(224, 242, 254, 0.58)"],
+        [0.50, "rgba(147, 197, 253, 0.22)"],
+        [1, "rgba(147, 197, 253, 0)"],
+      ]);
 
       // Piringan bulan terang di pusat cahaya
       ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, moonAlpha * 1.1)})`;
@@ -5160,10 +5883,15 @@
       drawCloud(cx, cy, 0.85 + (c % 3) * 0.28, weatherCloudiness, lighting);
     }
 
-    const camX = bus.x - w * (isPortrait ? 0.44 : 0.38);
-    const camY = bus.y - h * (isPortrait ? 0.58 : 0.55);
+    const worldViewW = w / CAMERA_ZOOM;
+    const worldViewH = h / CAMERA_ZOOM;
+    const camX = bus.x - worldViewW * (isPortrait ? 0.44 : 0.38);
+    const camY = bus.y - worldViewH * (isPortrait ? 0.58 : 0.55);
 
-    // 2. Multi-Biome Parallax Background (Flat 2D Minimalist)
+    // 2. Multi-Biome Parallax Background (Zoom-out 35% untuk cakupan pemandangan lebih luas)
+    ctx.save();
+    ctx.scale(CAMERA_ZOOM, CAMERA_ZOOM);
+
     const horizonY = bus.y - camY + 48;
     const farShift = camX * 0.18;
     const nearShift = camX * 0.42;
@@ -5171,21 +5899,21 @@
     const alphaA = zoneBlend.t > 0.001 ? 1.0 - zoneBlend.t * 0.45 : 1.0;
     const alphaB = zoneBlend.t > 0.001 ? smoothstep(zoneBlend.t) : 0.0;
 
-    drawParallaxLayer(FAR_TILES[zoneBlend.zoneA], farShift, horizonY, 30, w, alphaA);
+    drawParallaxLayer(FAR_TILES[zoneBlend.zoneA], farShift, horizonY, 30, worldViewW, alphaA);
     if (alphaB > 0.001) {
-      drawParallaxLayer(FAR_TILES[zoneBlend.zoneB], farShift, horizonY, 30, w, alphaB);
+      drawParallaxLayer(FAR_TILES[zoneBlend.zoneB], farShift, horizonY, 30, worldViewW, alphaB);
     }
 
-    drawParallaxLayer(NEAR_TILES[zoneBlend.zoneA], nearShift, horizonY, 24, w, alphaA);
+    drawParallaxLayer(NEAR_TILES[zoneBlend.zoneA], nearShift, horizonY, 24, worldViewW, alphaA);
     if (alphaB > 0.001) {
-      drawParallaxLayer(NEAR_TILES[zoneBlend.zoneB], nearShift, horizonY, 24, w, alphaB);
+      drawParallaxLayer(NEAR_TILES[zoneBlend.zoneB], nearShift, horizonY, 24, worldViewW, alphaB);
     }
 
-    // 3. World Space
+    // 3. World Space (Zoom-out 35%)
     ctx.save();
     ctx.translate(-camX, -camY);
 
-    drawUnlimitedRoad(camX, w, h, lighting.lampsOn);
+    drawUnlimitedRoad(camX, worldViewW, worldViewH, lighting.lampsOn);
     drawRainSplashes();
 
     particles.forEach((p) => {
@@ -5198,7 +5926,7 @@
 
     const renderQueue = [{ sortY: bus.y, draw: () => drawPlayerBusEntity(lighting.lampsOn) }];
     for (const car of npcCars) {
-      if (car.x > camX - 280 && car.x < camX + w + 280) {
+      if (car.x > camX - 280 && car.x < camX + worldViewW + 280) {
         renderQueue.push({
           sortY: car.y,
           draw: () => drawNpcVehicle(ctx, car, lighting.lampsOn),
@@ -5210,30 +5938,27 @@
       item.draw();
     }
 
-    ctx.restore();
+    ctx.restore(); // End world translate
+    ctx.restore(); // End CAMERA_ZOOM scale
 
-    // 4. Realistic Atmospheric Night Shading
+    // 4. Realistic Atmospheric Night Shading (single-pass fill tanpa alokasi gradient tiap frame)
     if (lighting.darkness > 0.015) {
-      ctx.save();
-      const nightShade = ctx.createLinearGradient(0, 0, 0, h);
-      nightShade.addColorStop(0, `rgba(7, 13, 30, ${lighting.darkness * 0.78})`);
-      nightShade.addColorStop(1, `rgba(12, 22, 48, ${lighting.darkness * 0.64})`);
-      ctx.fillStyle = nightShade;
+      ctx.fillStyle = `rgba(9, 17, 38, ${(lighting.darkness * 0.71).toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
-      ctx.restore();
     }
 
-    // 4B. Smooth Neon Streetlight & Architectural Sign Illumination (No Cones, Smooth Gradation)
+    // 4B. Smooth Neon Streetlight, Architectural Sign, SPBU & Bus Stop Illumination (Zoom-aligned)
     if (lighting.lampsOn && lighting.neonIntensity > 0.02) {
       ctx.save();
+      ctx.scale(CAMERA_ZOOM, CAMERA_ZOOM);
       ctx.translate(-camX, -camY);
       ctx.globalCompositeOperation = "lighter";
       ctx.globalAlpha = Math.min(0.88, 0.42 + lighting.neonIntensity * 0.46);
 
       const slFirst = Math.floor((camX - 240) / STREETLIGHT_SPACING);
-      const slLast = Math.ceil((camX + w + 240) / STREETLIGHT_SPACING);
+      const slLast = Math.ceil((camX + worldViewW + 240) / STREETLIGHT_SPACING);
 
-      // 1. Efek Cahaya Neon Smooth pada Tiang Lampu Jalan (PJU) — tanpa sorot cone
+      // 1. Efek Cahaya Neon Smooth pada Tiang Lampu Jalan (PJU) — berbasis cached sprite tanpa blur berat
       for (let slot = slFirst; slot <= slLast; slot++) {
         const info = getStreetlightWorldInfo(slot);
         if (!info) continue;
@@ -5242,42 +5967,25 @@
         const ly = info.lampY;
         const pal = info.palette;
 
-        // A. Pendaran halo neon smooth bertingkat dengan falloff halus tanpa tepi tajam
-        const smoothHalo = ctx.createRadialGradient(lx, ly + 4, 2, lx, ly + 8, 72);
-        smoothHalo.addColorStop(0, pal.glowInner);
-        smoothHalo.addColorStop(0.22, pal.glowMid);
-        smoothHalo.addColorStop(0.55, pal.beamMid);
-        smoothHalo.addColorStop(1, pal.glowOuter);
-        ctx.fillStyle = smoothHalo;
-        ctx.beginPath();
-        ctx.arc(lx, ly + 8, 72, 0, Math.PI * 2);
-        ctx.fill();
+        drawCachedGlow(ctx, lx, ly + 8, 72, 72, `pju_${pal.tubeEdge}`, [
+          [0, pal.glowInner],
+          [0.22, pal.glowMid],
+          [0.55, pal.beamMid],
+          [1, pal.glowOuter],
+        ]);
 
-        // B. Tabung lampu neon dengan transisi soft blur
-        ctx.save();
-        ctx.shadowColor = pal.tubeEdge;
-        ctx.shadowBlur = 14;
-        ctx.strokeStyle = pal.tubeCore;
-        ctx.lineWidth = 3.0;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(lx - 6.5, ly);
-        ctx.lineTo(lx + 6.5, ly);
-        ctx.stroke();
-        ctx.restore();
-
-
+        drawNeonTubeFast(ctx, lx - 6.5, ly, lx + 6.5, ly, pal.tubeCore, pal.glowMid, 2.8);
       }
 
-      // 2. Efek Neon Smooth Papan Bangunan Perkotaan (mengikuti posisi papan & kemiringan jalan bangunan)
+      // 2. Efek Neon Smooth Papan Bangunan Perkotaan
       const propSpacing = 320;
       const firstSlot = Math.floor((camX - 300) / propSpacing);
-      const lastSlot = Math.ceil((camX + w + 300) / propSpacing);
+      const lastSlot = Math.ceil((camX + worldViewW + 300) / propSpacing);
       const neonPalette = [
-        { core: "rgba(224, 242, 254, 0.90)", glow: "#38bdf8", mid: "rgba(56, 189, 248, 0.34)", soft: "rgba(56, 189, 248, 0.12)", outer: "rgba(14, 165, 233, 0)" },
-        { core: "rgba(255, 228, 230, 0.90)", glow: "#fb7185", mid: "rgba(251, 113, 133, 0.32)", soft: "rgba(251, 113, 133, 0.11)", outer: "rgba(244, 63, 94, 0)" },
-        { core: "rgba(209, 250, 229, 0.90)", glow: "#34d399", mid: "rgba(52, 211, 153, 0.32)", soft: "rgba(52, 211, 153, 0.11)", outer: "rgba(16, 185, 129, 0)" },
-        { core: "rgba(254, 249, 195, 0.90)", glow: "#facc15", mid: "rgba(250, 204, 21, 0.32)", soft: "rgba(250, 204, 21, 0.11)", outer: "rgba(234, 179, 8, 0)" },
+        { core: "rgba(224, 242, 254, 0.92)", glow: "rgba(56, 189, 248, 0.42)", mid: "rgba(56, 189, 248, 0.34)", soft: "rgba(56, 189, 248, 0.12)", outer: "rgba(14, 165, 233, 0)" },
+        { core: "rgba(255, 228, 230, 0.92)", glow: "rgba(251, 113, 133, 0.40)", mid: "rgba(251, 113, 133, 0.32)", soft: "rgba(251, 113, 133, 0.11)", outer: "rgba(244, 63, 94, 0)" },
+        { core: "rgba(209, 250, 229, 0.92)", glow: "rgba(52, 211, 153, 0.40)", mid: "rgba(52, 211, 153, 0.32)", soft: "rgba(52, 211, 153, 0.11)", outer: "rgba(16, 185, 129, 0)" },
+        { core: "rgba(254, 249, 195, 0.92)", glow: "rgba(250, 204, 21, 0.40)", mid: "rgba(250, 204, 21, 0.32)", soft: "rgba(250, 204, 21, 0.11)", outer: "rgba(234, 179, 8, 0)" },
       ];
 
       for (let slot = firstSlot; slot <= lastSlot; slot++) {
@@ -5289,17 +5997,16 @@
         const r1 = hashSeed(slot * 3 + 1);
         const r2 = hashSeed(slot * 3 + 2);
 
-        // Hanya render neon jika memang sedang berada di zona kota (zone === 2) dan punya bangunan (r1 < 0.72)
-        // Fade smooth berdasarkan jarak tepi layar + transisi zona agar selalu menempel pada bangunan yang tampil
         if (zone === 2 && r1 < 0.72) {
-          const edgeFadeX = Math.min(1, Math.max(0, Math.min((px - (camX - 180)) / 90, ((camX + w + 180) - px) / 90)));
+          const edgeFadeX = Math.min(1, Math.max(0, Math.min((px - (camX - 180)) / 90, ((camX + worldViewW + 180) - px) / 90)));
           const zoneFade = zoneB === 2 && zoneA !== 2 ? smoothstep(t) : zoneA === 2 && zoneB !== 2 ? 1.0 - smoothstep(t) : 1.0;
           const signFade = edgeFadeX * zoneFade;
           if (signFade <= 0.02) continue;
 
           const rh = r2 > 0.5 ? 74 : 56;
           const roadInfo = getRoadAtX(px, -74);
-          const nTheme = neonPalette[Math.abs(slot) % neonPalette.length];
+          const signIdx = Math.abs(slot) % neonPalette.length;
+          const nTheme = neonPalette[signIdx];
           const signLocalY = -(rh + 4);
 
           ctx.save();
@@ -5307,59 +6014,68 @@
           ctx.translate(px, roadInfo.y);
           ctx.rotate(roadInfo.angle * 0.35);
 
-          const signGlow = ctx.createRadialGradient(0, signLocalY, 4, 0, signLocalY, 54);
-          signGlow.addColorStop(0, nTheme.mid);
-          signGlow.addColorStop(0.5, nTheme.soft);
-          signGlow.addColorStop(1, nTheme.outer);
-          ctx.fillStyle = signGlow;
-          ctx.beginPath();
-          ctx.ellipse(0, signLocalY, 54, 16, 0, 0, Math.PI * 2);
-          ctx.fill();
+          drawCachedGlow(ctx, 0, signLocalY, 54, 16, `sign_${signIdx}`, [
+            [0, nTheme.mid],
+            [0.5, nTheme.soft],
+            [1, nTheme.outer],
+          ]);
 
-          ctx.save();
-          ctx.shadowColor = nTheme.glow;
-          ctx.shadowBlur = 10;
+          ctx.strokeStyle = nTheme.glow;
+          ctx.lineWidth = 5.5;
+          ctx.beginPath();
+          ctx.roundRect(-36, signLocalY - 3, 72, 6, 3);
+          ctx.stroke();
+
           ctx.strokeStyle = nTheme.core;
           ctx.lineWidth = 2.0;
           ctx.beginPath();
           ctx.roundRect(-36, signLocalY - 3, 72, 6, 3);
           ctx.stroke();
-          ctx.restore();
 
           ctx.restore();
         }
       }
 
-      // 3. Efek Neon Smooth Kanopi Halte Bus (diposisikan di bawah atap y = -40 agar tidak menutupi papan nama halte)
+      // 3. Efek Neon Smooth Kanopi SPBU
+      const spbuFirstSlot = Math.max(0, Math.floor((camX - 360 - FIRST_SPBU_X) / SPBU_INTERVAL));
+      const spbuLastSlot = Math.ceil((camX + worldViewW + 360 - FIRST_SPBU_X) / SPBU_INTERVAL);
+      for (let slot = spbuFirstSlot; slot <= spbuLastSlot; slot++) {
+        const spbu = getGasStationAtSlot(slot);
+        if (!spbu) continue;
+        const gRoad = getRoadAtX(spbu.x, -72);
+
+        ctx.save();
+        ctx.translate(spbu.x, gRoad.y);
+        ctx.rotate(gRoad.angle * 0.35);
+
+        drawCachedGlow(ctx, 0, -56, 105, 105, "spbu_glow", [
+          [0, "rgba(255, 255, 255, 0.36)"],
+          [0.45, "rgba(186, 230, 253, 0.14)"],
+          [1, "rgba(186, 230, 253, 0)"],
+        ]);
+
+        drawNeonTubeFast(ctx, -76, -58, 76, -58, "rgba(240, 249, 255, 0.94)", "rgba(56, 189, 248, 0.42)", 2.3);
+
+        ctx.restore();
+      }
+
+      // 4. Efek Neon Smooth Kanopi Halte Bus
       for (let i = 0; i < busStops.length; i++) {
         const stop = busStops[i];
-        if (stop.x < camX - 320 || stop.x > camX + w + 320) continue;
+        if (stop.x < camX - 320 || stop.x > camX + worldViewW + 320) continue;
         const sRoad = getRoadAtX(stop.x, -72);
 
         ctx.save();
         ctx.translate(stop.x, sRoad.y);
         ctx.rotate(sRoad.angle);
 
-        const stopGlow = ctx.createRadialGradient(0, -40, 4, 0, -40, 74);
-        stopGlow.addColorStop(0, "rgba(125, 211, 252, 0.28)");
-        stopGlow.addColorStop(0.5, "rgba(56, 189, 248, 0.09)");
-        stopGlow.addColorStop(1, "rgba(56, 189, 248, 0)");
-        ctx.fillStyle = stopGlow;
-        ctx.beginPath();
-        ctx.arc(0, -40, 74, 0, Math.PI * 2);
-        ctx.fill();
+        drawCachedGlow(ctx, 0, -40, 74, 74, "stop_glow", [
+          [0, "rgba(125, 211, 252, 0.28)"],
+          [0.5, "rgba(56, 189, 248, 0.09)"],
+          [1, "rgba(56, 189, 248, 0)"],
+        ]);
 
-        ctx.save();
-        ctx.shadowColor = "#38bdf8";
-        ctx.shadowBlur = 10;
-        ctx.strokeStyle = "rgba(224, 242, 254, 0.90)";
-        ctx.lineWidth = 2.0;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(-54, -40);
-        ctx.lineTo(54, -40);
-        ctx.stroke();
-        ctx.restore();
+        drawNeonTubeFast(ctx, -54, -40, 54, -40, "rgba(224, 242, 254, 0.92)", "rgba(56, 189, 248, 0.38)", 2.0);
 
         ctx.restore();
       }
@@ -5392,6 +6108,7 @@
     drawTopInfoHud(w, lighting, hud);
 
     drawVectorPedal(hud.rem, "REM", remPressed, "#f87171");
+    drawVectorPedal(hud.kopling, "KOPLING", koplingPressed, "#38bdf8");
     drawVectorPedal(hud.gas, "GAS", gasPressed, "#10b981");
 
     drawVectorButton(
